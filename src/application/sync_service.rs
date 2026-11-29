@@ -56,9 +56,16 @@ impl<'a> SyncService<'a> {
     }
 
     pub fn unload_idle_models(&self) -> usize {
-        self.embeddings.unload_idle_models()
+        let unloaded = self.embeddings.unload_idle_models()
             + self.ocr.unload_idle_models()
-            + self.captioner.unload_idle_captioner()
+            + self.captioner.unload_idle_captioner();
+        #[cfg(target_os = "linux")]
+        if unloaded > 0 {
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        unloaded
     }
 
     pub fn heavy_ml_guard(&self) -> ResourceGuardStatus {
@@ -208,7 +215,7 @@ impl<'a> SyncService<'a> {
                         let terms = extract_doc_terms(title, &ic.ocr_text, &ic.caption_text);
                         self.repo
                             .upsert_document(entry, title, &body, has_body, &terms)?;
-                        if allow_heavy_ml && self.cfg.embeddings_enabled {
+                        if allow_heavy_ml && self.cfg.embeddings_enabled && !spawn_images {
                             let _permit = self.throttle.acquire();
                             if !body.trim().is_empty() {
                                 match self.embeddings.embed_document(&body) {
@@ -659,14 +666,23 @@ impl<'a> SyncService<'a> {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        Command::new(exe)
+        match Command::new(exe)
             .args(["index", "sync-images"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .is_ok()
+        {
+            Ok(mut child) => {
+                // Reap the short-lived worker so completed runs do not accumulate zombies.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

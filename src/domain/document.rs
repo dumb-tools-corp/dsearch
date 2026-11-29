@@ -2,7 +2,7 @@ use crate::domain::search::ranker::ScoreBreakdown;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"];
+pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
