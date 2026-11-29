@@ -2,7 +2,7 @@ use crate::adapters::fs::inotify::{FsChangeEvent, LinuxInotifyWatcher};
 use crate::application::resources::{
     apply_background_priority, emit_daemon_event, unix_now, write_daemon_state, DaemonRuntimeState,
 };
-use crate::application::sync_service::{rewrite_compat_from_db, SyncService};
+use crate::application::sync_service::{rewrite_compat_from_db, trim_process_heap, SyncService};
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::ports::repository::IndexRepository;
@@ -74,6 +74,7 @@ impl<'a> WatcherService<'a> {
 
         // Initial startup sync ensures DB & inode_map match disk.
         self.sync_service.sync(self.spawn_images)?;
+        trim_process_heap();
         let mut last_reconcile_at = Instant::now();
         let mut last_maintenance_at = Instant::now();
         let debounce_window = Duration::from_millis(self.cfg.settings.watch.debounce_ms);
@@ -126,6 +127,7 @@ impl<'a> WatcherService<'a> {
             if last_reconcile_at.elapsed() >= reconcile_interval {
                 self.watcher.reconcile_watches();
                 self.sync_service.sync(self.spawn_images)?;
+                trim_process_heap();
                 last_reconcile_at = Instant::now();
             }
             if !events.is_empty() {
@@ -176,6 +178,7 @@ impl<'a> WatcherService<'a> {
                     // `sync` updates filename TF-IDF weights for renamed files, indexes created/modified
                     // files, rebuilds sparse IDF/postings if needed, and updates `file-index.txt` + `index.rev`.
                     self.sync_service.sync(self.spawn_images)?;
+                    trim_process_heap();
                 } else {
                     rewrite_compat_from_db(&self.cfg.cache_txt, &self.cfg.rev_file, self.repo)?;
                 }

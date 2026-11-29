@@ -59,11 +59,8 @@ impl<'a> SyncService<'a> {
         let unloaded = self.embeddings.unload_idle_models()
             + self.ocr.unload_idle_models()
             + self.captioner.unload_idle_captioner();
-        #[cfg(target_os = "linux")]
         if unloaded > 0 {
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            trim_process_heap();
         }
         unloaded
     }
@@ -683,6 +680,13 @@ impl<'a> SyncService<'a> {
             }
             Err(_) => false,
         }
+    }
+}
+
+pub fn trim_process_heap() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
