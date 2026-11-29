@@ -1,6 +1,7 @@
 use super::super::http;
 use super::super::rules;
 use crate::adapters::sqlite::knowledge::KnowledgeStore;
+use crate::application::resources::emit_daemon_event;
 use crate::config::AppConfig;
 use glob::Pattern;
 use serde_json::{json, Value};
@@ -310,6 +311,13 @@ pub(super) fn save_web_page(mut request: Request, cfg: &AppConfig, store: &Knowl
             if cfg.settings.web.track_visits {
                 let _ = store.record_visit(&canonical);
             }
+            emit_daemon_event(
+                &cfg.state_dir,
+                "browser_capture",
+                "Browser page indexed",
+                title,
+                "low",
+            );
             http::json(
                 request,
                 201,
@@ -389,11 +397,20 @@ pub(super) fn capture_conversation(mut request: Request, cfg: &AppConfig, store:
         return;
     }
     match store.capture_conversation(source_key, title, &messages) {
-        Ok(id) => http::json(
-            request,
-            200,
-            json!({"status": "captured", "conversation_id": id, "message_count": messages.len()}),
-        ),
+        Ok(id) => {
+            emit_daemon_event(
+                &cfg.state_dir,
+                "browser_capture",
+                "AI conversation captured",
+                title,
+                "low",
+            );
+            http::json(
+                request,
+                200,
+                json!({"status": "captured", "conversation_id": id, "message_count": messages.len()}),
+            )
+        }
         Err(error) => http::json(request, 400, json!({"error": error.to_string()})),
     }
 }

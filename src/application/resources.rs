@@ -310,6 +310,69 @@ pub fn read_daemon_state(path: &Path) -> Option<DaemonRuntimeState> {
     serde_json::from_str(&raw).ok()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonEvent {
+    pub id: u64,
+    pub timestamp: u64,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: String,
+}
+
+/// Append a lightweight daemon/indexer notification event to
+/// `<state_dir>/events.jsonl` (capped to the latest 40 lines) so desktop shells
+/// like Quickshell can watch it with zero polling overhead.
+pub fn emit_daemon_event(state_dir: &Path, kind: &str, title: &str, body: &str, urgency: &str) {
+    let _ = fs::create_dir_all(state_dir);
+    let path = state_dir.join("events.jsonl");
+    let mut lines: Vec<String> = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let last_id = lines
+        .last()
+        .and_then(|l| serde_json::from_str::<DaemonEvent>(l).ok())
+        .map(|e| e.id)
+        .unwrap_or(0);
+    let event = DaemonEvent {
+        id: now_ms.max(last_id + 1),
+        timestamp: unix_now(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        urgency: urgency.to_string(),
+    };
+    if let Ok(line) = serde_json::to_string(&event) {
+        lines.push(line);
+        if lines.len() > 40 {
+            let excess = lines.len() - 40;
+            lines.drain(0..excess);
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        if fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn read_daemon_events(state_dir: &Path, since_id: u64) -> Vec<DaemonEvent> {
+    let path = state_dir.join("events.jsonl");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<DaemonEvent>(line).ok())
+        .filter(|ev| ev.id > since_id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +483,25 @@ mod tests {
 
         fs::write(ac.join("online"), "1\n").unwrap();
         assert!(!is_on_battery_in(&root));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_events_append_and_filter_by_cursor() {
+        let root = std::env::temp_dir().join(format!(
+            "dsearch-events-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        emit_daemon_event(&root, "browser_capture", "Captured", "Rust docs", "low");
+        emit_daemon_event(&root, "ocr_complete", "OCR done", "Indexed 2 images", "low");
+        let all = read_daemon_events(&root, 0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].kind, "browser_capture");
+        assert_eq!(all[1].kind, "ocr_complete");
+        let after_first = read_daemon_events(&root, all[0].id);
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].kind, "ocr_complete");
         let _ = fs::remove_dir_all(root);
     }
 }

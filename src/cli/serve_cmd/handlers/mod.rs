@@ -26,9 +26,12 @@ pub(super) fn handle_api(
         .collect();
 
     match (method, parts.as_slice()) {
-        // System, settings, models, unified search, compact launcher & SSE RAG
+        // System, settings, models, unified search, compact launcher, calendar, events & SSE RAG
         (Method::Get, ["api", "health"]) => system::health(request, cfg),
         (Method::Get, ["api", "status"]) => system::status(request, cfg),
+        (Method::Post, ["api", "pause"]) => system::pause(request, cfg),
+        (Method::Get, ["api", "calendar"]) => system::calendar(request, cfg, &url),
+        (Method::Get, ["api", "events"]) => system::events(request, cfg, &url),
         (Method::Get, ["api", "models"]) => system::models(request, cfg),
         (Method::Get, ["api", "settings"]) => system::get_settings(request),
         (Method::Post, ["api", "settings"]) => system::set_setting(request),

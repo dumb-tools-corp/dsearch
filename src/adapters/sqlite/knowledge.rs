@@ -468,6 +468,54 @@ impl KnowledgeStore {
         rows.collect()
     }
 
+    pub fn list_recent_knowledge(&self, limit: usize) -> rusqlite::Result<Vec<KnowledgeHit>> {
+        let conn = self.connect()?;
+        let mut hits = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT CAST(id AS TEXT), title, substr(content, 1, 200), updated_at, url
+                 FROM web_pages
+                 ORDER BY updated_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], |row| {
+                Ok(KnowledgeHit {
+                    kind: "web_page".into(),
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    snippet: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    url: Some(row.get(4)?),
+                })
+            })?;
+            hits.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.title,
+                        COALESCE((SELECT substr(m.content, 1, 200) FROM messages m
+                                  WHERE m.conversation_id = c.id ORDER BY m.rowid DESC LIMIT 1), ''),
+                        c.updated_at
+                 FROM conversations c
+                 ORDER BY c.updated_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], |row| {
+                Ok(KnowledgeHit {
+                    kind: "conversation".into(),
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    snippet: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    url: None,
+                })
+            })?;
+            hits.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        hits.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(hits)
+    }
+
     pub fn search_saved_knowledge(
         &self,
         query: &str,

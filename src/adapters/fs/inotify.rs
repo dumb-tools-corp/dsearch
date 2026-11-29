@@ -42,6 +42,7 @@ pub struct LinuxInotifyWatcher {
     wd_to_path: HashMap<i32, PathBuf>,
     path_to_wd: HashMap<PathBuf, i32>,
     pending_cookies: HashMap<u32, (Instant, PathBuf, bool)>,
+    watch_limit_hit: bool,
 }
 
 impl LinuxInotifyWatcher {
@@ -65,6 +66,7 @@ impl LinuxInotifyWatcher {
             wd_to_path: HashMap::new(),
             path_to_wd: HashMap::new(),
             pending_cookies: HashMap::new(),
+            watch_limit_hit: false,
         };
 
         for root in &roots {
@@ -75,6 +77,10 @@ impl LinuxInotifyWatcher {
 
     pub fn has_pending_cookies(&self) -> bool {
         !self.pending_cookies.is_empty()
+    }
+
+    pub fn take_watch_limit_hit(&mut self) -> bool {
+        std::mem::replace(&mut self.watch_limit_hit, false)
     }
 
     /// Re-add watches for roots and directories that appeared after daemon startup.
@@ -117,6 +123,8 @@ impl LinuxInotifyWatcher {
         if wd >= 0 {
             self.wd_to_path.insert(wd, dir.to_path_buf());
             self.path_to_wd.insert(dir.to_path_buf(), wd);
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            self.watch_limit_hit = true;
         }
     }
 

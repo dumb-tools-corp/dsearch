@@ -287,14 +287,19 @@ pub fn unified_search(
     }
 
     // 2. Saved knowledge (web pages, conversations, saved AI answers).
-    if parsed.wants_knowledge() && !parsed.text.trim().is_empty() {
+    if parsed.wants_knowledge() && (!parsed.text.trim().is_empty() || parsed.has_filters()) {
         if let Ok(knowledge) = KnowledgeStore::open(&cfg.db_path) {
             let fetch = if parsed.has_filters() {
                 limit.saturating_mul(4).min(100)
             } else {
                 limit
             };
-            if let Ok(saved) = knowledge.search_saved_knowledge(&parsed.text, fetch) {
+            let saved_res = if parsed.text.trim().is_empty() {
+                knowledge.list_recent_knowledge(fetch)
+            } else {
+                knowledge.search_saved_knowledge(&parsed.text, fetch)
+            };
+            if let Ok(saved) = saved_res {
                 for (rank, hit) in saved.into_iter().enumerate() {
                     if !parsed.matches_knowledge(&hit.kind, hit.url.as_deref(), hit.updated_at) {
                         continue;

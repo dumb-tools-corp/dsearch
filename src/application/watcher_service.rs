@@ -1,6 +1,6 @@
 use crate::adapters::fs::inotify::{FsChangeEvent, LinuxInotifyWatcher};
 use crate::application::resources::{
-    apply_background_priority, unix_now, write_daemon_state, DaemonRuntimeState,
+    apply_background_priority, emit_daemon_event, unix_now, write_daemon_state, DaemonRuntimeState,
 };
 use crate::application::sync_service::{rewrite_compat_from_db, SyncService};
 use crate::config::AppConfig;
@@ -85,11 +85,33 @@ impl<'a> WatcherService<'a> {
         let mut pending_deletes: HashSet<(PathBuf, bool)> = HashSet::new();
         let mut has_dirty = false;
         let mut last_event_at: Option<Instant> = None;
+        let mut inotify_limit_notified = false;
+        if self.watcher.take_watch_limit_hit() {
+            inotify_limit_notified = true;
+            emit_daemon_event(
+                &self.cfg.state_dir,
+                "inotify_limit",
+                "dsearch inotify watch limit hit",
+                "Increase fs.inotify.max_user_watches (run `dsearch doctor`)",
+                "critical",
+            );
+        }
 
         while running.load(Ordering::SeqCst) {
             let events = self
                 .watcher
                 .poll_events(self.cfg.settings.watch.poll_interval_ms as i32)?;
+
+            if !inotify_limit_notified && self.watcher.take_watch_limit_hit() {
+                inotify_limit_notified = true;
+                emit_daemon_event(
+                    &self.cfg.state_dir,
+                    "inotify_limit",
+                    "dsearch inotify watch limit hit",
+                    "Increase fs.inotify.max_user_watches (run `dsearch doctor`)",
+                    "critical",
+                );
+            }
 
             if last_maintenance_at.elapsed() >= maintenance_interval {
                 let unloaded = self.sync_service.unload_idle_models() as u64;

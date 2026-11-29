@@ -1,11 +1,17 @@
 use super::super::http;
+use crate::adapters::calendar::evolution_db::EvolutionDbStore;
+use crate::adapters::calendar::ics_files::IcsFilesStore;
 use crate::adapters::sqlite::knowledge::KnowledgeStore;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
+use crate::adapters::wayland::hyprland::HyprlandDesktop;
+use crate::application::calendar_service::CalendarService;
 use crate::application::query_service::{unified_search, UnifiedSearchHit};
+use crate::application::resources::read_daemon_events;
 use crate::cli::{answer_cmd, status_cmd};
 use crate::config::AppConfig;
 use crate::domain::search::filters::ParsedQuery;
 use serde_json::{json, Value};
+use std::fs;
 use std::process::Command;
 use std::thread;
 use tiny_http::Request;
@@ -23,6 +29,62 @@ pub(super) fn status(request: Request, cfg: &AppConfig) {
         Ok(report) => http::json(request, 200, report),
         Err(error) => http::json(request, 500, json!({"error": error.to_string()})),
     }
+}
+
+pub(super) fn pause(mut request: Request, cfg: &AppConfig) {
+    let body = http::read_body(&mut request).unwrap_or_default();
+    let input: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let pause_file = cfg.state_dir.join("ml.paused");
+    let currently_paused = pause_file.exists();
+    let next_paused = input
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(!currently_paused);
+
+    let _ = fs::create_dir_all(&cfg.state_dir);
+    let io_result = if next_paused {
+        fs::write(&pause_file, "1\n")
+    } else if pause_file.exists() {
+        fs::remove_file(&pause_file)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = io_result {
+        http::json(request, 500, json!({"error": error.to_string()}));
+        return;
+    }
+    match status_cmd::collect_status(cfg) {
+        Ok(report) => http::json(request, 200, report),
+        Err(error) => http::json(request, 500, json!({"error": error.to_string()})),
+    }
+}
+
+pub(super) fn calendar(request: Request, cfg: &AppConfig, url: &str) {
+    let from = http::query_parameter(url, "from").filter(|v| !v.trim().is_empty());
+    let days = http::query_parameter(url, "days")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(60)
+        .clamp(1, 366);
+    let ics_store = IcsFilesStore::new(cfg.ics_globs.clone());
+    let evo_store = EvolutionDbStore::new(cfg.evolution_db_globs.clone());
+    let desktop = HyprlandDesktop;
+    let service = CalendarService::new(
+        vec![&ics_store, &evo_store],
+        &desktop,
+        cfg.default_event_duration_mins,
+    );
+    match service.list_upcoming(from.as_deref(), days) {
+        Ok(events) => http::json(request, 200, json!({"events": events})),
+        Err(error) => http::json(request, 400, json!({"error": error.to_string()})),
+    }
+}
+
+pub(super) fn events(request: Request, cfg: &AppConfig, url: &str) {
+    let since = http::query_parameter(url, "since")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let list = read_daemon_events(&cfg.state_dir, since);
+    http::json(request, 200, json!({"events": list}));
 }
 
 pub(super) fn models(request: Request, cfg: &AppConfig) {
@@ -177,7 +239,9 @@ pub(super) fn launcher(request: Request, cfg: &AppConfig, url: &str) {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(8)
         .clamp(1, 50);
-    let semantic = cfg.settings.indexing.embeddings_enabled;
+    let semantic = http::query_parameter(url, "semantic")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(cfg.settings.indexing.embeddings_enabled);
 
     match unified_search(cfg, &query, limit, semantic, false) {
         Ok(hits) => {
