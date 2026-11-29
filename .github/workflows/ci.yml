@@ -27,16 +27,9 @@ jobs:
         run: cargo test --all-targets
       - name: Validate bundled frontend JavaScript
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          html = Path("src/frontend/index.html").read_text()
-          scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
-          if not scripts:
-              raise SystemExit("No bundled frontend script found")
-          Path("/tmp/gsearch-frontend.js").write_text("\n".join(scripts))
-          PY
-          node --check /tmp/gsearch-frontend.js
+          for script in src/frontend/js/*.js; do
+            node --check --input-type=module < "$script"
+          done
       - name: Validate browser extension manifests
         run: |
           python3 - <<'PY'

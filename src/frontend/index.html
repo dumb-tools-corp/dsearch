@@ -1,494 +1,358 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>Good Search</title>
-<style>
-:root{color-scheme:dark;--bg:#0a0c11;--surface:#10131a;--raised:#171b25;--line:#1f2532;--line2:#2c3446;--text:#e8ebf2;--muted:#8791a5;--accent:#7ea4ff;--accent-hi:#9bb9ff;--accent-ink:#09111f;--danger:#f08a8a;--ok:#5fd4a8;--warm:#f2c46d;--r1:6px;--r2:10px;--r3:16px}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 Geist,Inter,ui-sans-serif,system-ui,sans-serif;height:100vh;overflow:hidden;-webkit-font-smoothing:antialiased}
-button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.ic{width:16px;height:16px;flex:none}
-.app{height:100vh;display:grid;grid-template-columns:var(--sw) minmax(0,1fr);transition:grid-template-columns .14s cubic-bezier(.2,.8,.2,1);position:relative;--sw:var(--sw-open,268px)}
-.app.collapsed{--sw:64px}
-.sidebar{background:var(--surface);border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0;overflow:hidden}
-.brand{height:60px;display:flex;align-items:center;gap:12px;padding:0 18px;font-weight:650;font-size:15px;flex:none}
-.logo{width:28px;height:28px;border:1px solid var(--line2);border-radius:9px;display:grid;place-items:center;color:var(--accent);font-size:16px;flex:none}
-.side-actions{padding:4px 10px 6px;display:grid;gap:2px}
-.navbtn{display:flex;align-items:center;gap:11px;border:0;background:transparent;text-align:left;border-radius:var(--r1);padding:9px 11px;color:var(--muted);white-space:nowrap;width:100%}
-.navbtn:hover,.navbtn.active{background:var(--raised);color:var(--text)}
-.navbtn.primary{background:var(--accent);color:var(--accent-ink);font-weight:600;margin-bottom:6px}
-.navbtn.primary:hover{background:var(--accent-hi)}
-.chat-filter{padding:6px 12px 0}
-.chat-filter input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:var(--r1);padding:7px 10px;font-size:13px}
-.section-label{font-size:12px;color:var(--muted);padding:14px 12px 5px;font-weight:550}
-.history{overflow:auto;padding:0 8px 12px;flex:1;min-height:0}
-.empty-note{color:var(--muted);font-size:12px;padding:14px 12px}
-.conversation-row{display:flex;align-items:center;border-radius:var(--r1);position:relative}
-.conversation-row:hover,.conversation-row.active{background:var(--raised)}
-.conversation-row.active::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:2px;border-radius:2px;background:var(--accent)}
-.conversation{flex:1;min-width:0;border:0;background:transparent;text-align:left;padding:8px 11px;color:var(--muted);display:flex;align-items:center;gap:8px}
-.conversation-row:hover .conversation,.conversation-row.active .conversation{color:var(--text)}
-.ctitle{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.src-chip{font-size:11px;color:var(--accent);border:1px solid var(--line2);border-radius:99px;padding:0 7px;flex:none;line-height:18px}
-.conversation-actions{display:none;gap:1px;padding-right:4px}
-.conversation-row:hover .conversation-actions,.conversation-row:focus-within .conversation-actions{display:flex}
-.conversation-actions button{border:0;background:transparent;color:var(--muted);border-radius:5px;padding:5px;display:grid;place-items:center}
-.conversation-actions button:hover{background:var(--line);color:var(--text)}
-.conversation-actions .delete:hover{color:var(--danger)}
-.sidebar-bottom{border-top:1px solid var(--line);padding:8px 10px;display:grid;gap:2px;flex:none}
-.status{font-size:12px;color:var(--muted);padding:6px 11px;display:flex;align-items:center;gap:9px;white-space:nowrap}
-.status::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
-.status[data-state=ok]::before{background:var(--ok)}.status[data-state=bad]::before{background:var(--danger)}
-@media(min-width:721px){
- .app.collapsed .label,.app.collapsed .status,.app.collapsed .chat-filter,.app.collapsed .history,.app.collapsed .brand-name{display:none}
- .app.collapsed .navbtn{justify-content:center;padding:10px 0}.app.collapsed .brand{justify-content:center;padding:0}
- .app.collapsed .sidebar-bottom{padding:8px 10px}.app.collapsed #sideToggle .ic{transform:scaleX(-1)}
- .app.collapsed .sidebar{background:var(--bg)}
- .app.collapsed .sidebar>.history+.sidebar-bottom{margin-top:auto}
- .app.collapsed .history{display:block;visibility:hidden;flex:1}
-}
-.main{display:flex;flex-direction:column;min-width:0;height:100vh}
-.topbar{height:60px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 24px;gap:12px;flex:none}
-.top-left{display:flex;align-items:center;gap:10px;min-width:0}
-.top-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.top-meta{color:var(--muted);font-size:12px;font-family:"Geist Mono",ui-monospace,monospace;border:1px solid var(--line);border-radius:99px;padding:2px 10px;white-space:nowrap}
-.menu-btn{display:none;border:0;background:transparent;color:var(--muted);padding:6px;border-radius:var(--r1)}
-.scrim{display:none}
-.view{display:none;flex:1;min-height:0}.view.active{display:flex;flex-direction:column}
-.chat-scroll{flex:1;overflow:auto;padding:28px 20px 16px}
-.chat-inner{max-width:780px;margin:0 auto}
-.welcome{min-height:50vh;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:30px}
-.welcome-mark{width:52px;height:52px;border:1px solid var(--line2);border-radius:16px;display:grid;place-items:center;font-size:26px;color:var(--accent);margin-bottom:20px;background:var(--surface)}
-h1{font-size:28px;letter-spacing:-.03em;margin:0 0 10px;font-weight:650}
-.welcome p{color:var(--muted);max-width:440px;margin:0}
-.message{display:grid;grid-template-columns:32px minmax(0,1fr);gap:14px;margin:26px 0}
-.message.user{grid-template-columns:1fr;justify-items:end}
-.message.user .avatar,.message.user .message-role{display:none}
-.message.user .message-body{background:var(--raised);border:1px solid var(--line);border-radius:var(--r3) var(--r3) 4px var(--r3);padding:10px 15px;max-width:82%;line-height:1.6}
-.avatar{width:30px;height:30px;border:1px solid var(--line2);border-radius:9px;display:grid;place-items:center;color:var(--accent);font-size:13px;background:var(--surface)}
-.message-body{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.75}
-.message-role{font-size:12px;color:var(--muted);margin:0 0 6px;font-weight:550}
-.message-content.streaming:empty::after{content:none}
-.message-content.streaming:not(:empty)::after{content:'';display:inline-block;width:7px;height:15px;margin-left:3px;vertical-align:-2px;background:var(--accent);border-radius:1px;animation:caret 1s steps(2,start) infinite}
-@keyframes caret{to{opacity:0}}
-.thinking-panel{border:1px solid var(--line);background:var(--surface);border-radius:var(--r2);padding:10px 14px;margin:0 0 12px;color:var(--muted);font-size:12px}
-.thinking-heading{display:flex;align-items:center;gap:9px;color:var(--text);font-weight:600}
-.thinking-pulse{width:7px;height:7px;border-radius:50%;background:var(--accent);animation:pulse 1.4s ease-in-out infinite}
-@keyframes pulse{50%{opacity:.3}}
-.thinking-detail{margin-top:3px;color:var(--muted)}
-.message-actions{display:flex;gap:6px;margin-top:10px}
-.message-actions button{border:1px solid transparent;background:transparent;color:var(--muted);border-radius:var(--r1);padding:3px 9px;font-size:12px}
-.message-actions button:hover{color:var(--text);background:var(--raised);border-color:var(--line)}
-.message-actions button[hidden]{display:none}
-.message-content blockquote{margin:12px 0;padding:8px 14px;border-left:2px solid var(--accent);color:var(--muted);background:var(--surface);border-radius:0 var(--r1) var(--r1) 0}
-.message-content table{border-collapse:collapse;width:100%;display:block;overflow-x:auto;margin:14px 0;font-size:13px}
-.message-content th,.message-content td{border:1px solid var(--line);padding:8px 11px;text-align:left}
-.message-content th{background:var(--surface)}
-.message-content p{margin:0 0 12px}.message-content h2,.message-content h3{margin:22px 0 8px;line-height:1.3}
-.message-content ul{padding-left:22px;margin:8px 0 14px}.message-content li{margin:4px 0}
-.message-content pre{overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:var(--r2);padding:14px;margin:12px 0;font-size:13px}
-.message-content code{font-family:"Geist Mono",ui-monospace,SFMono-Regular,monospace;background:var(--raised);border-radius:4px;padding:2px 5px;font-size:.9em}
-.message-content pre code{background:transparent;padding:0}.message-content a{color:var(--accent)}
-.message-content a.citation{text-decoration:none;font-size:11px;vertical-align:super;padding:0 2px}
-.evidence-title{font-size:12px;color:var(--muted);margin:0 0 8px;font-weight:550}
-.sources{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;display:grid;gap:6px}
-.source{display:block;padding:9px 12px;border:1px solid var(--line);border-radius:var(--r2);color:var(--text);text-decoration:none;font-size:13px;background:var(--surface)}
-.source:hover{border-color:var(--line2);background:var(--raised)}.source:target{border-color:var(--accent)}
-.source small{display:block;color:var(--muted);margin-top:3px;font-size:12px;white-space:normal}
-.composer-wrap{padding:8px 20px 14px;flex:none}
-.composer{max-width:780px;margin:auto;border:1px solid var(--line2);background:var(--surface);border-radius:var(--r3);padding:12px 12px 10px;transition:border-color .15s,box-shadow .15s}
-.composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px #7ea4ff26}
-.composer textarea{width:100%;resize:none;min-height:48px;max-height:200px;background:transparent;border:0;outline:0;padding:4px 6px;display:block}
-.composer-bottom{display:flex;align-items:center;justify-content:space-between;padding-top:8px;gap:10px}
-.composer-options{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:99px;padding:3px 10px;font-size:12px;color:var(--muted);cursor:pointer;background:transparent;max-width:100%}
-.pill:hover{border-color:var(--line2);color:var(--text)}
-.model-picker{max-width:190px;background:transparent;border:0;outline:0;color:var(--text);font-size:12px;padding:2px 0;cursor:pointer;text-overflow:ellipsis}
-option{background:var(--surface);color:var(--text)}
-.send{border:0;border-radius:99px;background:var(--accent);color:var(--accent-ink);width:34px;height:34px;display:grid;place-items:center;flex:none}
-.send:hover{background:var(--accent-hi)}.send:disabled{opacity:.4;cursor:default}
-.send.wide{width:auto;padding:0 18px;font-weight:600;border-radius:var(--r2)}
-.composer-note{max-width:780px;margin:8px auto 0;text-align:center;font-size:12px;color:var(--muted)}
-input[type=checkbox]{appearance:none;width:30px;height:18px;border-radius:99px;background:var(--line2);position:relative;cursor:pointer;transition:background .15s;flex:none;padding:0;border:0;margin:0}
-input[type=checkbox]::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--text);transition:transform .15s}
-input[type=checkbox]:checked{background:var(--accent)}input[type=checkbox]:checked::after{transform:translateX(12px);background:var(--accent-ink)}
-input:not([type=checkbox]),textarea,select.field{background:var(--surface);border:1px solid var(--line);border-radius:var(--r1);padding:8px 11px;outline:0}
-.composer textarea,.model-picker{background:transparent;border:0;border-radius:0}.composer textarea{padding:4px 6px}.model-picker{padding:2px 0}
-input:not([type=checkbox]):focus,.panel textarea:focus{border-color:var(--accent)}
-.btn,.save{background:var(--raised);border:1px solid var(--line2);padding:7px 14px;border-radius:var(--r1);color:var(--text)}
-.btn:hover,.save:hover{border-color:var(--muted)}
-.btn.primary,.save.dirty{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
-.panel{max-width:860px;width:100%;margin:0 auto;padding:30px 24px 60px;overflow:auto}
-.panel h2{font-size:22px;margin:0 0 6px;letter-spacing:-.02em}.panel>p,.sub{color:var(--muted);margin:0 0 20px}
-.panel h3.group,.panel h3.day{font-size:12px;font-weight:600;color:var(--muted);margin:28px 0 4px;padding-bottom:6px;border-bottom:1px solid var(--line)}
-.filter{width:100%;margin:0 0 6px}
-.searchbar{display:flex;gap:8px;margin:0 0 18px}.searchbar input{flex:1;padding:11px 14px;border-radius:var(--r2)}
-.result{padding:13px 14px;border:1px solid transparent;border-radius:var(--r2);margin:0 -14px}
-.result[style*=pointer]:hover{background:var(--surface);border-color:var(--line)}
-.result strong{display:block;font-weight:600}.result div{color:var(--muted);margin:2px 0}.result small{color:var(--accent);font-size:12px}
-.visit{display:flex;align-items:center;gap:13px;padding:9px 14px;margin:0 -14px;border-radius:var(--r2);text-decoration:none;color:inherit}
-.visit:hover{background:var(--surface)}
-.fav{width:30px;height:30px;border-radius:8px;background:var(--raised);border:1px solid var(--line);display:grid;place-items:center;color:var(--accent);font-weight:600;font-size:13px;flex:none}
-.vbody{flex:1;min-width:0}.vt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.vh{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.vtime{color:var(--muted);font-size:12px;flex:none;font-variant-numeric:tabular-nums}
-.empty{color:var(--muted);padding:40px 0;text-align:center}
-.setting{display:grid;grid-template-columns:1fr minmax(200px,340px);gap:18px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
-.setting label{font-weight:550}.setting small{display:block;color:var(--muted);font-weight:400;margin-top:2px;font-family:"Geist Mono",ui-monospace,monospace;font-size:11px}
-.setting input:not([type=checkbox]){width:100%}.setting>div:last-child{display:flex;gap:8px;align-items:center}
-.card{margin-top:34px;border:1px solid var(--line);border-radius:var(--r3);padding:22px;background:var(--surface)}
-.card h3{margin:0 0 4px;font-size:16px}.card h4{margin:22px 0 8px;font-size:13px}
-.f{display:grid;gap:6px;font-size:13px;font-weight:550;margin-bottom:14px}.f textarea,.f input{width:100%;font-weight:400;resize:vertical}
-.row3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-.testrow{display:flex;gap:8px;flex-wrap:wrap}.testrow input{flex:1;min-width:220px}
-#ruleTestResult{margin:10px 0 0;color:var(--muted)}
-.toast{position:fixed;bottom:22px;right:22px;background:var(--raised);border:1px solid var(--line2);padding:10px 15px;border-radius:var(--r2);display:none;box-shadow:0 8px 30px #0008;max-width:360px;z-index:30}
-@media(max-width:720px){
- .app{grid-template-columns:1fr}
- .sidebar{position:fixed;inset:0 auto 0 0;width:280px;z-index:20;transform:translateX(-100%);transition:transform .2s}
- .app.open .sidebar{transform:none}.app.open .scrim{display:block;position:fixed;inset:0;background:#0009;z-index:15}
- .menu-btn{display:grid}.topbar{padding:0 14px}.top-meta{display:none}.chat-scroll{padding:18px 14px}.composer-wrap{padding:8px 12px 12px}
- .setting{grid-template-columns:1fr}.row3{grid-template-columns:1fr}.composer-note{display:none}
- .message.user .message-body{max-width:92%}
-}
-
-*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
-::selection{background:#7ea4ff40}
-.app.resizing{transition:none;user-select:none;cursor:col-resize}
-.logo{background:#7ea4ff1a;border-color:#7ea4ff40}
-.app.collapsed .brand{cursor:pointer}
-.navbtn.active{background:#7ea4ff14;color:var(--accent)}
-.navbtn.primary.active{background:var(--accent);color:var(--accent-ink)}
-.navbtn .kbd{margin-left:auto}
-.kbd{font:11px/18px "Geist Mono",ui-monospace,monospace;color:var(--muted);border:1px solid var(--line);border-radius:5px;padding:0 6px;background:var(--bg)}
-.navbtn.primary .kbd{color:#09111fb0;background:#ffffff30;border-color:transparent}
-.conversation-row.active{background:#7ea4ff14}
-.conversation-actions button[aria-label^=Unpin],.conversation-actions button[aria-label^=Pin]{color:var(--muted)}
-.section-label:first-child{color:var(--warm)}
-.src-chip{background:#7ea4ff14;border-color:#7ea4ff33}
-.message.user .message-body{background:#7ea4ff14;border-color:#7ea4ff2e}
-.avatar{background:#7ea4ff14;border-color:#7ea4ff33}
-.thinking-pulse{box-shadow:0 0 0 4px #7ea4ff22}
-.composer{box-shadow:0 10px 40px -18px #000c}
-.top-meta{color:var(--accent);border-color:#7ea4ff33;background:#7ea4ff0d}
-.resizer{position:fixed;top:0;bottom:0;left:calc(var(--sw) - 3px);width:6px;cursor:col-resize;z-index:12;transition:left .14s cubic-bezier(.2,.8,.2,1)}
-.resizer::after{content:"";position:absolute;left:2px;top:0;bottom:0;width:2px;background:var(--accent);opacity:0;transition:opacity .15s}
-.resizer:hover::after,.app.resizing .resizer::after{opacity:.6}
-.app.resizing .resizer{transition:none}
-.app.collapsed .resizer{cursor:e-resize}
-@media(max-width:720px){.resizer{display:none}.kbd{display:none}}
-@media(min-width:721px){.app.collapsed .kbd{display:none}}
-.sheet-bg{position:fixed;inset:0;background:#000a;z-index:40;display:none;place-items:center;backdrop-filter:blur(3px)}
-.sheet-bg.open{display:grid}
-.sheet{width:min(440px,92vw);background:var(--surface);border:1px solid var(--line2);border-radius:var(--r3);padding:20px 22px;box-shadow:0 24px 80px #000b}
-.sheet h3{margin:0 0 12px;font-size:16px}
-.sheet .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);color:var(--muted)}
-.sheet .row:last-of-type{border:0}.sheet .row span:first-child{color:var(--text)}
-.sheet .foot{margin-top:12px;font-size:12px;color:var(--muted)}
-
-@media(min-width:721px){
- .sidebar{grid-column:1;grid-row:1}.main{grid-column:2;grid-row:1}
- .app.collapsed.peek .sidebar{position:fixed;left:0;top:0;bottom:0;width:var(--sw-open,268px);z-index:25;background:var(--surface);box-shadow:12px 0 40px -12px #000c}
- .app.collapsed.peek .label,.app.collapsed.peek .brand-name{display:inline}
- .app.collapsed.peek .status{display:flex}.app.collapsed.peek .chat-filter{display:block}
- .app.collapsed.peek .history{display:block;visibility:visible}
- .app.collapsed.peek .kbd{display:inline-block}
- .app.collapsed.peek .navbtn{justify-content:flex-start;padding:9px 11px}
- .app.collapsed.peek .brand{justify-content:flex-start;padding:0 18px}
- .app.collapsed.peek #sideToggle .ic{transform:none}
- .app.peek .resizer{display:none}
-}
-@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="dsearch-api-token" content="__DSEARCH_API_TOKEN__">
+  <title>dsearch</title>
+  <link rel="stylesheet" href="/assets/styles/tokens.css">
+  <link rel="stylesheet" href="/assets/styles/layout.css">
+  <link rel="stylesheet" href="/assets/styles/components.css">
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
-<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
-<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
-<symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h8M18 6h2M4 12h2.8M11.2 12H20M4 18h10.8M19.2 18H20"/><circle cx="15" cy="6" r="2.2"/><circle cx="9" cy="12" r="2.2"/><circle cx="17" cy="18" r="2.2"/></symbol>
-<symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
-<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
-<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
-<symbol id="i-chip" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></symbol>
-<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5zM3 13l9 5 9-5"/></symbol>
-<symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></symbol>
-<symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></symbol>
-<symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/></symbol>
-</defs></svg>
-<style>.ic{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}</style>
-<div class="app" id="app">
-<aside class="sidebar">
-  <div class="brand"><span class="logo">H</span><span class="brand-name">Good Search</span></div>
-  <div class="side-actions">
-    <button class="navbtn primary" id="newChat" title="New chat"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span class="label">New chat</span></button>
-    <button class="navbtn" data-view="search" title="Search knowledge"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span class="label">Search knowledge</span></button>
-    <button class="navbtn" data-view="history" title="Reading history"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg><span class="label">Reading history</span></button>
-    <button class="navbtn" data-view="settings" title="Settings"><svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg><span class="label">Settings</span></button>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h8M18 6h2M4 12h2.8M11.2 12H20M4 18h10.8M19.2 18H20"/><circle cx="15" cy="6" r="2.2"/><circle cx="9" cy="12" r="2.2"/><circle cx="17" cy="18" r="2.2"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  </defs></svg>
+
+  <div class="app" id="app">
+    <aside class="sidebar">
+      <div class="brand" id="brandBtn">
+        <span class="logo">D</span>
+        <span class="brand-name">dsearch</span>
+      </div>
+      <div class="side-actions">
+        <button class="navbtn primary active" data-view="search" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <span class="label">Search</span>
+          <span class="kbd">/</span>
+        </button>
+        <button class="navbtn" id="newChat" data-view="chat" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>
+          <span class="label">Chat</span>
+        </button>
+        <button class="navbtn" data-view="history" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>
+          <span class="label">Reading history</span>
+        </button>
+        <button class="navbtn" data-view="settings" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg>
+          <span class="label">Settings</span>
+        </button>
+      </div>
+      <div class="chat-filter">
+        <input id="chatFilter" type="search" placeholder="Filter chats" aria-label="Filter chats">
+      </div>
+      <div class="history" id="history"></div>
+      <div class="sidebar-bottom">
+        <button class="navbtn" id="sideToggle" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-panel"/></svg>
+          <span class="label">Collapse sidebar</span>
+        </button>
+        <div class="status" id="status" data-state="">
+          <span class="status-text" id="statusText">Connecting to local dsearch…</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="scrim" id="scrim"></div>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="top-left">
+          <button class="menu-btn" id="menuBtn" type="button" aria-label="Open menu">
+            <svg class="ic"><use href="#i-menu"/></svg>
+          </button>
+          <div class="top-title" id="topTitle">Search knowledge</div>
+        </div>
+        <div class="top-right">
+          <button class="btn sm" id="toggleRagBtn" type="button" title="Open streaming RAG answer drawer (a)">
+            <svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg>
+            <span>Ask AI</span>
+          </button>
+          <div class="top-meta" id="modelLabel">local</div>
+        </div>
+      </header>
+
+      <!-- Search + Split-Pane Live Preview View -->
+      <section class="view active" id="searchView">
+        <div class="search-workspace">
+          <div class="search-header">
+            <form class="searchbar" id="searchForm">
+              <div class="search-input-wrap">
+                <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+                <input
+                  id="searchInput"
+                  type="search"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Search files, OCR text, web pages, chats… (type:pdf source:web in:calendar after:2026-01)"
+                  aria-label="Search query"
+                >
+              </div>
+              <button class="btn primary" type="submit">Search</button>
+              <button class="btn" id="askFromSearch" type="button">
+                <svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg>
+                <span>Stream Answer</span>
+              </button>
+            </form>
+
+            <div class="filter-pills" id="filterPills" role="group" aria-label="Inline query filters">
+              <button class="filter-pill" type="button" data-filter-key="type" data-filter-val="pdf">type:pdf</button>
+              <button class="filter-pill" type="button" data-filter-key="type" data-filter-val="md">type:md</button>
+              <button class="filter-pill" type="button" data-filter-key="type" data-filter-val="image">type:image</button>
+              <button class="filter-pill" type="button" data-filter-key="type" data-filter-val="code">type:code</button>
+              <button class="filter-pill" type="button" data-filter-key="source" data-filter-val="doc">source:doc</button>
+              <button class="filter-pill" type="button" data-filter-key="source" data-filter-val="web">source:web</button>
+              <button class="filter-pill" type="button" data-filter-key="source" data-filter-val="conversation">source:chat</button>
+              <button class="filter-pill" type="button" data-filter-key="in" data-filter-val="calendar">in:calendar</button>
+              <label class="after-pill" id="afterPillWrap">
+                <span>after:</span>
+                <input id="afterMonthInput" type="month" aria-label="Filter after month (YYYY-MM)">
+              </label>
+              <button class="btn ghost sm" id="clearFiltersBtn" type="button" hidden>Clear filters</button>
+            </div>
+          </div>
+
+          <div class="search-split">
+            <div class="results-pane" id="resultsPane">
+              <div class="results-meta">
+                <span id="resultsCount">Type to search your local index</span>
+                <span id="searchLatency"></span>
+              </div>
+              <div id="searchResults" role="listbox" aria-label="Search results"></div>
+            </div>
+
+            <aside class="preview-pane" id="previewPane" aria-label="Live result preview">
+              <div class="preview-empty" id="previewEmpty">
+                Select a result with <span class="kbd">j</span>/<span class="kbd">k</span> or click to inspect matched snippets, metadata, and OCR/web text excerpts.
+              </div>
+              <div id="previewContent" hidden>
+                <div class="preview-header">
+                  <h2 class="preview-title" id="previewTitle"></h2>
+                  <div class="preview-actions">
+                    <button class="btn sm" id="previewCopyBtn" type="button" title="Copy path (y)">Copy path</button>
+                    <button class="btn primary sm" id="previewOpenBtn" type="button" title="Open (Enter)">Open</button>
+                  </div>
+                </div>
+                <div class="preview-path" id="previewPath"></div>
+                <div class="preview-meta-grid" id="previewMeta"></div>
+                <div>
+                  <div class="preview-section-label">Matched snippet</div>
+                  <div class="preview-snippet-box" id="previewSnippet"></div>
+                </div>
+                <div id="previewOcrWrap" hidden>
+                  <div class="preview-section-label">OCR / Caption text</div>
+                  <div class="preview-excerpt-box" id="previewOcr"></div>
+                </div>
+                <div>
+                  <div class="preview-section-label" id="previewExcerptLabel">Text excerpt</div>
+                  <div class="preview-excerpt-box" id="previewExcerpt"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- Saved Conversations / Chat View -->
+      <section class="view" id="chatView">
+        <div class="chat-scroll" id="chatScroll">
+          <div class="chat-inner" id="messages"></div>
+        </div>
+        <div class="composer-wrap">
+          <form class="composer" id="composer">
+            <textarea id="prompt" placeholder="Ask dsearch about your documents…" rows="2" aria-label="Message"></textarea>
+            <div class="composer-bottom">
+              <div class="top-left">
+                <select id="modelPicker" aria-label="Answer model"></select>
+                <label class="filter-pill">
+                  <input id="groundingToggle" type="checkbox" checked>
+                  <span>Local sources</span>
+                </label>
+              </div>
+              <button class="btn primary" id="send" type="submit">Send</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Reading History View -->
+      <section class="view" id="historyView">
+        <div class="panel">
+          <h2>Reading history</h2>
+          <input id="visitFilter" type="search" placeholder="Filter by title or site" style="width:100%;margin-bottom:12px">
+          <div id="visitResults"></div>
+        </div>
+      </section>
+
+      <!-- Settings View -->
+      <section class="view" id="settingsView">
+        <div class="panel">
+          <h2>Settings</h2>
+          <div id="settingsFields">Loading configuration…</div>
+          <div class="card">
+            <h3>Website capture rules</h3>
+            <label>Allowed domains<textarea id="ruleAllowDomains" rows="2"></textarea></label>
+            <label>Ignored domains<textarea id="ruleExcludeDomains" rows="3"></textarea></label>
+            <label>Ignored URL patterns<textarea id="ruleExcludePatterns" rows="3"></textarea></label>
+            <div class="row3">
+              <label>Minimum text length<input id="ruleMinText" type="number" min="100" max="100000"></label>
+              <label>Minimum paragraphs<input id="ruleMinParagraphs" type="number" min="1" max="500"></label>
+              <label>Maximum page size (MB)<input id="ruleMaxSize" type="number" min="1" max="100"></label>
+            </div>
+            <button id="saveWebRules" type="button" class="btn primary">Save website rules</button>
+            <div class="searchbar">
+              <input id="ruleTestUrl" type="url" placeholder="https://example.com/article" style="flex:1">
+              <button id="testWebRule" type="button" class="btn">Test URL</button>
+            </div>
+            <p id="ruleTestResult" class="empty-note" aria-live="polite"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Streaming RAG Answer Drawer -->
+      <aside class="rag-drawer" id="ragDrawer" aria-label="Streaming RAG answer">
+        <div class="rag-drawer-header">
+          <div class="top-left">
+            <svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg>
+            <strong id="ragTitle">Grounded Answer</strong>
+          </div>
+          <div class="top-right">
+            <button class="btn sm" id="ragStopBtn" type="button" hidden>Stop</button>
+            <button class="btn ghost sm" id="ragCloseBtn" type="button" aria-label="Close answer drawer">
+              <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="rag-drawer-body">
+          <form class="searchbar" id="ragForm">
+            <input id="ragInput" type="search" placeholder="Ask a question across your indexed knowledge…" style="flex:1">
+            <button class="btn primary sm" type="submit">Ask</button>
+          </form>
+          <div class="rag-status" id="ragStatus"></div>
+          <div class="rag-answer" id="ragAnswer"></div>
+          <div>
+            <div class="preview-section-label" id="ragSourcesHeading" hidden>Cited sources</div>
+            <div class="sources-list" id="ragSources"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Compact Keyboard Hint Bar -->
+      <footer class="hint-bar" id="hintBar" aria-label="Keyboard shortcuts">
+        <div class="hint-group">
+          <span><span class="kbd">/</span> Focus</span>
+          <span><span class="kbd">j</span>/<span class="kbd">k</span> Move</span>
+          <span><span class="kbd">Enter</span> Open</span>
+          <span><span class="kbd">y</span> Copy path</span>
+          <span><span class="kbd">a</span> Ask AI</span>
+          <span><span class="kbd">Esc</span> Clear</span>
+        </div>
+        <div class="hint-group">
+          <span><span class="kbd">?</span> All shortcuts</span>
+        </div>
+      </footer>
+    </main>
   </div>
-  <div class="chat-filter"><input id="chatFilter" type="search" placeholder="Filter chats" aria-label="Filter chats"></div>
-  <div class="history" id="history"></div>
-  <div class="sidebar-bottom">
-    <button class="navbtn" id="sideToggle" type="button" title="Collapse or expand sidebar"><svg class="ic" aria-hidden="true"><use href="#i-panel"/></svg><span class="label">Collapse sidebar</span></button>
-    <div class="status" id="status" data-state="">Connecting to local Good Search…</div>
+
+  <!-- Keyboard Shortcuts Sheet -->
+  <div class="sheet-bg" id="shortcutSheet" role="dialog" aria-label="Keyboard shortcuts">
+    <div class="sheet">
+      <h3>Keyboard shortcuts</h3>
+      <div class="sheet-row"><span>Focus search input</span><span class="kbd">/</span></div>
+      <div class="sheet-row"><span>Next / previous result</span><span class="kbd">j / k</span></div>
+      <div class="sheet-row"><span>Open selected result</span><span class="kbd">Enter</span></div>
+      <div class="sheet-row"><span>Copy selected path or URL</span><span class="kbd">y</span></div>
+      <div class="sheet-row"><span>Stream RAG answer for query</span><span class="kbd">a</span></div>
+      <div class="sheet-row"><span>Close drawer or clear search</span><span class="kbd">Esc</span></div>
+      <div class="sheet-row"><span>Toggle sidebar</span><span class="kbd">Ctrl+B</span></div>
+      <div class="sheet-row"><span>Show this sheet</span><span class="kbd">?</span></div>
+    </div>
   </div>
-</aside>
-<div class="scrim" id="scrim"></div>
-<main class="main">
-  <header class="topbar"><div class="top-left"><button class="menu-btn" id="menuBtn" type="button" aria-label="Open menu"><svg class="ic"><use href="#i-menu"/></svg></button><div class="top-title" id="topTitle">New conversation</div></div><div class="top-meta" id="modelLabel">local</div></header>
-  <section class="view active" id="chatView">
-    <div class="chat-scroll" id="chatScroll"><div class="chat-inner" id="messages"><div class="welcome"><div class="welcome-mark">⌬</div><h1>Your knowledge, connected.</h1><p>Ask about your indexed documents and saved pages. Answers are generated locally and cite their sources.</p></div></div></div>
-    <div class="composer-wrap"><form class="composer" id="composer"><textarea id="prompt" placeholder="Ask Good Search about your documents…" rows="2" aria-label="Message"></textarea>
-      <div class="composer-bottom"><div class="composer-options">
-        <label class="pill" title="Model used for this answer"><svg class="ic"><use href="#i-chip"/></svg><select class="model-picker" id="modelPicker" aria-label="Answer model"><option value="">Configured model</option></select></label>
-        <label class="pill" title="When on, answers must be supported by your indexed sources"><svg class="ic"><use href="#i-layers"/></svg><span>Local sources</span><input id="groundingToggle" type="checkbox" checked></label>
-      </div><button class="send" id="send" type="submit" aria-label="Send"><svg class="ic"><use href="#i-up"/></svg></button></div></form>
-      <div class="composer-note">Enter to send, Shift+Enter for a new line. Chats are saved locally.</div></div>
-  </section>
-  <section class="view" id="searchView"><div class="panel"><h2>Search your knowledge</h2><p>Find files, saved answers, conversations and captured web pages.</p><form class="searchbar" id="searchForm"><input id="searchInput" type="search" placeholder="Search articles and conversations"><button class="send wide">Search</button></form><div id="searchResults"></div></div></section>
-  <section class="view" id="historyView"><div class="panel"><h2>Reading history</h2><p>Pages saved by Good Search, newest first.</p><input class="filter" id="visitFilter" type="search" placeholder="Filter by title or site"><div id="visitResults"></div></div></section>
-  <section class="view" id="settingsView"><div class="panel"><h2>Settings</h2><p>Changes are written through Good Search's configuration command. Some settings take effect after a service restart.</p><div id="settingsFields">Loading configuration…</div>
-    <div class="card"><h3>Website capture rules</h3><p class="sub">Excluded domains also block their subdomains.</p>
-      <label class="f">Allowed domains<textarea id="ruleAllowDomains" rows="2" placeholder="example.com, blog.example.org"></textarea></label>
-      <label class="f">Ignored domains<textarea id="ruleExcludeDomains" rows="3" placeholder="private.example.com, bank.example"></textarea></label>
-      <label class="f">Ignored URL patterns<textarea id="ruleExcludePatterns" rows="3" placeholder="*://*/login*&#10;*://*/checkout*"></textarea></label>
-      <div class="row3"><label class="f">Minimum text length<input id="ruleMinText" type="number" min="100" max="100000"></label><label class="f">Minimum paragraphs<input id="ruleMinParagraphs" type="number" min="1" max="500"></label><label class="f">Maximum page size (MB)<input id="ruleMaxSize" type="number" min="1" max="100"></label></div>
-      <button id="saveWebRules" type="button" class="btn primary">Save website rules</button>
-      <h4>Test a URL</h4><div class="testrow"><input id="ruleTestUrl" type="url" placeholder="https://example.com/article"><button id="testWebRule" type="button" class="btn">Test URL</button></div><p id="ruleTestResult" aria-live="polite"></p>
-      <p class="sub" style="margin:14px 0 0">Use <b>Ignore this site</b> in the extension popup to add the active site here. Common payment, banking and sign-in domains are always blocked.</p></div>
-  </div></section>
-</main>
-</div>
-<div class="toast" id="toast"></div>
-<script>
-const $=id=>document.getElementById(id);
-let activeConversation=null, busy=false;
-function toast(message){const el=$('toast');el.textContent=message;el.style.display='block';setTimeout(()=>el.style.display='none',2600)}
-const GSEARCH_API_TOKEN = "__GSEARCH_API_TOKEN__";
-async function api(path,options={}){const headers={'Content-Type':'application/json','Authorization':'Bearer '+GSEARCH_API_TOKEN,...(options.headers||{})};const response=await fetch(path,{...options,headers});const data=await response.json();if(!response.ok)throw new Error(data.error||response.statusText);return data}
-function showView(name){document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));$(name+'View').classList.add('active');document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===name))}
-function escapeHtml(value){return String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
-function inlineMarkdown(value){let html=escapeHtml(value);html=html.replace(/\x60([^\x60]+)\x60/g,'<code>$1</code>');html=html.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');html=html.replace(/(^|[^*])\*([^*]+)\*/g,'$1<em>$2</em>');html=html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');html=html.replace(/\[(\d+)\]/g,'<a class="citation" href="#source-$1">[$1]</a>');return html}
-function tableCells(line){return line.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(cell=>cell.trim())}
-function renderMarkdown(value){const lines=String(value||'').replace(/\r/g,'').split('\n');let html='',paragraph=[],list=false,code=false,codeLines=[];const closeParagraph=()=>{if(paragraph.length){html+='<p>'+paragraph.map(inlineMarkdown).join('<br>')+'</p>';paragraph=[]}};const closeList=()=>{if(list){html+='</ul>';list=false}};for(let i=0;i<lines.length;i++){const line=lines[i];const trimmed=line.trim();if(trimmed.startsWith('```')){closeParagraph();closeList();if(code){html+='<pre><code>'+escapeHtml(codeLines.join('\n'))+'</code></pre>';codeLines=[];code=false}else code=true;continue}if(code){codeLines.push(line);continue}if(trimmed.startsWith('|')&&i+1<lines.length&&/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i+1])){closeParagraph();closeList();const headers=tableCells(line);i+=2;let rows='';while(i<lines.length&&lines[i].trim().startsWith('|')){const cells=tableCells(lines[i]);rows+='<tr>'+headers.map((_,index)=>'<td>'+(cells[index]?inlineMarkdown(cells[index]):'')+'</td>').join('')+'</tr>';i++}i--;html+='<table><thead><tr>'+headers.map(cell=>'<th>'+inlineMarkdown(cell)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table>';continue}if(!trimmed){closeParagraph();closeList();continue}if(/^\s*>/.test(line)){closeParagraph();closeList();const quote=[];while(i<lines.length&&/^\s*>/.test(lines[i])){quote.push(lines[i].replace(/^\s*>\s?/,''));i++}i--;html+='<blockquote>'+quote.map(inlineMarkdown).join('<br>')+'</blockquote>';continue}const heading=/^(#{1,3})\s+(.+)$/.exec(line);if(heading){closeParagraph();closeList();const level=heading[1].length;html+='<h'+level+'>'+inlineMarkdown(heading[2])+'</h'+level+'>';continue}const bullet=/^\s*[-*]\s+(.+)$/.exec(line);if(bullet){closeParagraph();if(!list){html+='<ul>';list=true}html+='<li>'+inlineMarkdown(bullet[1])+'</li>';continue}closeList();paragraph.push(line)}closeParagraph();closeList();if(code)html+='<pre><code>'+escapeHtml(codeLines.join('\n'))+'</code></pre>';return html}
-function addMessage(role,content,sources=[],model=null,options={}){const welcome=document.querySelector('.welcome');if(welcome)welcome.remove();const item=document.createElement('article');item.className='message '+role;const avatar=document.createElement('div');avatar.className='avatar '+role;avatar.textContent=role==='user'?'You':'H';const body=document.createElement('div');body.className='message-body';const label=document.createElement('div');label.className='message-role';label.textContent=role==='user'?'You':('Good Search'+(model?' · '+model:''));const text=document.createElement('div');text.className='message-content';text.innerHTML=renderMarkdown(content);body.append(label);let progressTitle=null,progressDetail=null;if(options.live){const panel=document.createElement('div');panel.className='thinking-panel';const heading=document.createElement('div');heading.className='thinking-heading';const pulse=document.createElement('span');pulse.className='thinking-pulse';progressTitle=document.createElement('span');progressTitle.textContent='Reasoning';heading.append(pulse,progressTitle);progressDetail=document.createElement('div');progressDetail.className='thinking-detail';progressDetail.textContent='Working through the retrieved evidence…';panel.append(heading,progressDetail);body.append(panel)}body.append(text);if(sources.length){const list=document.createElement('div');list.className='sources';const heading=document.createElement('div');heading.className='evidence-title';heading.textContent='Sources · '+sources.length+(sources.length===1?' passage':' passages');list.append(heading);sources.forEach(source=>{const link=document.createElement('a');link.className='source';link.id='source-'+(source.id||'');link.href=source.url||(source.path?'file://'+encodeURI(source.path)+(source.page?'#page='+source.page:''):'#');link.textContent='['+(source.id||'')+'] '+(source.name||source.path||'Source');const small=document.createElement('small');small.textContent=(source.page?'Page '+source.page+' · ':'')+(source.snippet||'');link.append(small);list.append(link)});body.append(list)}if(role==='assistant'){const actions=document.createElement('div');actions.className='message-actions';const copy=document.createElement('button');copy.type='button';copy.textContent='Copy';copy.onclick=async()=>{try{await navigator.clipboard.writeText(content);toast('Answer copied')}catch(error){toast('Could not copy answer: '+error.message)}};actions.append(copy);if(options.retry){const retry=document.createElement('button');retry.type='button';retry.textContent='Retry';retry.onclick=()=>{item.remove();retryLastAnswer()};actions.append(retry)}if(options.regenerate){const regenerate=document.createElement('button');regenerate.type='button';regenerate.className='regenerate-action';regenerate.textContent='Regenerate';regenerate.onclick=()=>{item.remove();retryLastAnswer()};actions.append(regenerate)}body.append(actions)}item.append(avatar,body);$('messages').append(item);const regenButtons=[...$('messages').querySelectorAll('.regenerate-action')];regenButtons.forEach((button,index)=>button.hidden=index!==regenButtons.length-1);$('chatScroll').scrollTop=$('chatScroll').scrollHeight;return {item,text,progressTitle,progressDetail}}
-async function loadHistory(){const data=await api('/api/conversations?limit=200');$('history').replaceChildren();data.conversations.forEach(conversation=>{const row=document.createElement('div');row.className='conversation-row';const button=document.createElement('button');button.className='conversation'+(conversation.id===activeConversation?' active':'');button.textContent=(conversation.pinned?'📌 ':'')+conversation.title;button.title=conversation.title;button.onclick=()=>openConversation(conversation.id);const actions=document.createElement('div');actions.className='conversation-actions';const rename=document.createElement('button');rename.type='button';rename.textContent='✎';rename.title='Rename conversation';rename.setAttribute('aria-label','Rename '+conversation.title);rename.onclick=async event=>{event.stopPropagation();const title=prompt('Rename conversation',conversation.title);if(title===null)return;if(!title.trim()){toast('A conversation title cannot be empty.');return}try{await api('/api/conversations/'+encodeURIComponent(conversation.id),{method:'PATCH',body:JSON.stringify({title:title.trim()})});await loadHistory();if(activeConversation===conversation.id)$('topTitle').textContent=title.trim()}catch(error){toast(error.message)}};const pin=document.createElement('button');pin.type='button';pin.textContent=conversation.pinned?'⌑':'⌖';pin.title=conversation.pinned?'Unpin conversation':'Pin conversation';pin.setAttribute('aria-label',pin.title);pin.onclick=async event=>{event.stopPropagation();try{await api('/api/conversations/'+encodeURIComponent(conversation.id),{method:'PATCH',body:JSON.stringify({pinned:!conversation.pinned})});await loadHistory()}catch(error){toast(error.message)}};const remove=document.createElement('button');remove.type='button';remove.className='delete';remove.textContent='×';remove.title='Delete conversation';remove.setAttribute('aria-label','Delete '+conversation.title);remove.onclick=async event=>{event.stopPropagation();if(!confirm('Delete “'+conversation.title+'” and all its messages? This cannot be undone.'))return;try{await api('/api/conversations/'+encodeURIComponent(conversation.id),{method:'DELETE'});if(activeConversation===conversation.id){activeConversation=null;$('messages').replaceChildren();$('messages').innerHTML='<div class="welcome"><div class="welcome-mark">⌬</div><h1>Your knowledge, connected.</h1><p>Start a new conversation whenever you are ready.</p></div>';$('topTitle').textContent='Your knowledge, connected.'}await loadHistory()}catch(error){toast(error.message)}};actions.append(rename,pin,remove);row.append(button,actions);$('history').append(row)})}
-async function newConversation(){const data=await api('/api/conversations',{method:'POST',body:JSON.stringify({title:'New conversation'})});activeConversation=data.id;$('messages').replaceChildren();$('messages').innerHTML='<div class="welcome"><div class="welcome-mark">⌬</div><h1>What are we looking for?</h1><p>Ask a question and Good Search will retrieve relevant passages from your local index.</p></div>';$('topTitle').textContent='New conversation';showView('chat');await loadHistory();$('prompt').focus()}
-async function openConversation(id){const data=await api('/api/conversations/'+encodeURIComponent(id));activeConversation=id;$('messages').replaceChildren();if(!data.messages.length){$('messages').innerHTML='<div class="welcome"><div class="welcome-mark">⌬</div><h1>Continue your research.</h1></div>'}const lastAssistant=data.messages.reduce((found,message,index)=>message.role==='assistant'?index:found,-1);data.messages.forEach((m,index)=>addMessage(m.role,m.content,m.sources||[],m.model,{regenerate:index===lastAssistant}));$('topTitle').textContent='Conversation';showView('chat');await loadHistory()}
-function updateLiveProgress(live,update){if(!live?.progressTitle||!live?.progressDetail)return;const chars=Number(update.thinking_chars)||0;const status=update.status;if(status==='thinking'||chars>0){live.progressTitle.textContent='Reasoning';live.progressDetail.textContent=chars?('Reasoning stream received · '+chars.toLocaleString()+' characters'):'Working through the retrieved evidence…'}else if(status==='streaming'){live.progressTitle.textContent='Writing the final answer';live.progressDetail.textContent='Reasoning complete · composing the response'}else if(status==='generating'){live.progressTitle.textContent='Starting the model';live.progressDetail.textContent='Loading the model and preparing retrieved context…'}else if(status==='ready'){live.progressTitle.textContent='Answer complete';live.progressDetail.textContent='Final answer received'}else if(status==='unavailable'||status==='failed'){live.progressTitle.textContent='Generation stopped';live.progressDetail.textContent=update.error||'The model did not return an answer.'}}
-async function waitForJob(jobId,onUpdate=()=>{}){let cursor=0,answer='';for(let attempt=0;attempt<3600;attempt++){await new Promise(resolve=>setTimeout(resolve,200));const job=await api('/api/jobs/'+encodeURIComponent(jobId)+'?after='+cursor);if(job.reset){answer=job.answer||''}else{answer+=job.delta||''}cursor=Number.isFinite(job.seq)?job.seq:cursor;job.answer=job.answer!==undefined?job.answer:answer;onUpdate(job);if(job.status==='ready'||job.status==='unavailable'||job.status==='failed'||job.status==='cancelled')return job;$('status').textContent=job.status==='streaming'?'Writing final answer…':job.status==='thinking'?'Reasoning…':job.status==='generating'?'Starting local model…':'Waiting for local answer worker…'}throw new Error('Answer is taking longer than expected. The generation may still finish in the background; reopen this conversation to check it.')}
-async function retryLastAnswer(){if(busy||!activeConversation)return;busy=true;$('send').disabled=true;$('status').textContent='Retrying answer…';let live=null;try{const queued=await api('/api/conversations/'+encodeURIComponent(activeConversation)+'/regenerate',{method:'POST',body:JSON.stringify({model:$('modelPicker').value||undefined,grounding:$('groundingToggle').checked})});live=addMessage('assistant','',[],$('modelPicker').value||null,{live:true});live.text.classList.add('streaming');const job=await waitForJob(queued.job_id,update=>{updateLiveProgress(live,update);if(update.answer!==undefined)live.text.innerHTML=renderMarkdown(update.answer)});live.item.remove();const result=job.result||{};if(job.status==='ready'&&result.status==='ready'){addMessage('assistant',result.answer||'',result.sources||[],result.model,{regenerate:true})}else{const message=job.error||result.error||'Good Search could not regenerate this answer.';const partial=job.answer||'';addMessage('assistant',partial?partial+'\n\n**Generation interrupted:** '+message:message,result.sources||[],result.model,{retry:true});toast(message)}await loadHistory()}catch(error){if(live)live.item.remove();addMessage('assistant','Good Search error: '+error.message,[],null,{retry:true});toast(error.message)}finally{busy=false;$('send').disabled=false;$('status').textContent='Local service connected'}}
-async function sendMessage(content){if(busy||!content.trim())return;if(!activeConversation)await newConversation();busy=true;$('send').disabled=true;addMessage('user',content);$('prompt').value='';$('status').textContent=$('groundingToggle').checked?'Retrieving local sources…':'Preparing general-knowledge answer…';let live=null;try{const queued=await api('/api/conversations/'+encodeURIComponent(activeConversation)+'/messages',{method:'POST',body:JSON.stringify({content,model:$('modelPicker').value||undefined,grounding:$('groundingToggle').checked})});if(!queued.job_id)throw new Error(queued.error||'Good Search did not return a generation job.');live=addMessage('assistant','',[],$('modelPicker').value||null,{live:true});live.text.classList.add('streaming');const job=await waitForJob(queued.job_id,update=>{updateLiveProgress(live,update);if(update.answer!==undefined)live.text.innerHTML=renderMarkdown(update.answer)});live.item.remove();const result=job.result||{};if(job.status==='ready'&&result.status==='ready'){addMessage('assistant',result.answer||'',result.sources||[],result.model,{regenerate:true})}else{const message=job.error||result.error||'I could not generate an answer from the indexed sources.';const partial=job.answer||'';addMessage('assistant',partial?partial+'\n\n**Generation interrupted:** '+message:message,result.sources||[],result.model,{retry:true});toast(message)}await loadHistory()}catch(error){if(live)live.item.remove();addMessage('assistant','Good Search error: '+error.message,[],null,{retry:true});toast(error.message)}finally{busy=false;$('send').disabled=false;$('status').textContent='Local service connected'}}
-$('composer').addEventListener('submit',e=>{e.preventDefault();sendMessage($('prompt').value)});
-$('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('composer').requestSubmit()}});
-$('newChat').onclick=newConversation;
-document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{showView(b.dataset.view);if(b.dataset.view==='settings'){loadSettings();loadWebRules();}if(b.dataset.view==='history')loadVisits()});
-async function openWebPage(id){try{const data=await api('/api/web-pages/'+encodeURIComponent(id));const page=data.page;const root=$('searchResults');root.replaceChildren();const article=document.createElement('article');const title=document.createElement('h2');title.textContent=page.title;const meta=document.createElement('p');meta.textContent=[page.author,page.site_name,page.published_at].filter(Boolean).join(' · ');const body=document.createElement('div');body.textContent=page.content;body.style.whiteSpace='pre-wrap';body.style.lineHeight='1.8';body.style.marginTop='22px';const link=document.createElement('a');link.href=page.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Open original article ↗';link.style.color='var(--accent)';article.append(title,meta,link,body);root.append(article)}catch(error){toast(error.message)}}
-$('searchForm').addEventListener('submit',async e=>{e.preventDefault();const q=$('searchInput').value;try{const data=await api('/api/search?q='+encodeURIComponent(q));$('searchResults').replaceChildren();data.results.forEach(r=>{const el=document.createElement('div');el.className='result';const title=document.createElement('strong');title.textContent=r.title;const snippet=document.createElement('div');snippet.textContent=r.snippet;const meta=document.createElement('small');meta.textContent=r.kind;el.append(title,snippet,meta);if(r.kind==='conversation'||r.kind==='answer'){el.onclick=()=>openConversation(r.id);el.style.cursor='pointer';if(r.kind==='answer')meta.textContent='Saved AI answer'}else if(r.kind==='web_page'){el.onclick=()=>openWebPage(r.id);el.style.cursor='pointer'}else if(r.kind==='file'){el.onclick=()=>{location.href='file://'+encodeURI(r.path)+(r.page?'#page='+r.page:'')};el.style.cursor='pointer'}$('searchResults').append(el)})}catch(error){toast(error.message)}});
-async function loadWebRules(){try{const data=await api('/api/rules');const r=data.rules||{};$('ruleAllowDomains').value=(r.allow_domains||[]).join(', ');$('ruleExcludeDomains').value=(r.exclude_domains||[]).join(', ');$('ruleExcludePatterns').value=(r.exclude_patterns||[]).join('\n');$('ruleMinText').value=r.minimum_text_length??800;$('ruleMinParagraphs').value=r.minimum_paragraphs??4;$('ruleMaxSize').value=r.max_page_size_mb??10}catch(error){$('ruleTestResult').textContent=error.message}}
-$('saveWebRules').addEventListener('click',async()=>{const list=id=>$(id).value.split(/[\n,]/).map(v=>v.trim()).filter(Boolean);try{await api('/api/rules',{method:'PUT',body:JSON.stringify({allow_domains:list('ruleAllowDomains'),exclude_domains:list('ruleExcludeDomains'),exclude_patterns:list('ruleExcludePatterns'),minimum_text_length:Number($('ruleMinText').value),minimum_paragraphs:Number($('ruleMinParagraphs').value),max_page_size_mb:Number($('ruleMaxSize').value)})});toast('Website capture rules saved');await loadWebRules()}catch(error){toast(error.message)}});
-$('testWebRule').addEventListener('click',async()=>{const url=$('ruleTestUrl').value.trim();if(!url){$('ruleTestResult').textContent='Enter a URL to test.';return}try{const result=await api('/api/rules/test',{method:'POST',body:JSON.stringify({url})});$('ruleTestResult').textContent=result.allowed?'Allowed · '+result.normalized_url:'Blocked · '+result.reason}catch(error){$('ruleTestResult').textContent=error.message}});
-async function loadSettings(){
- try{
-  const data=await api('/api/settings'),settings=data.settings||{};
-  const paths=settings.paths||{},indexing=settings.indexing||{},pdf=indexing.pdf||{},images=indexing.images||{};
-  const models=settings.models||{},resources=settings.resources||{},answer=settings.answer||{},search=settings.search||{};
-  const calendar=settings.calendar||{},watch=settings.watch||{},web=settings.web||{},frontend=settings.frontend||{},conversations=settings.conversations||{};
-  const fields=[
-   ['paths.roots','Search roots (comma separated)',(paths.roots||[]).join(', ')],
-   ['search.default_limit','Default search results',search.default_limit],
-   ['search.include_hidden','Include hidden files',search.include_hidden],
-   ['search.scan_max_depth','Maximum scan depth',search.scan_max_depth],
-   ['search.scan_max_results','Maximum scan results',search.scan_max_results],
-   ['search.excluded_directories','Excluded directories',(search.excluded_directories||[]).join(', ')],
-   ['search.excluded_extensions','Excluded extensions',(search.excluded_extensions||[]).join(', ')],
-   ['indexing.embeddings_enabled','Enable semantic embeddings',indexing.embeddings_enabled],
-   ['indexing.pdf.enabled','Index PDFs',pdf.enabled],
-   ['indexing.pdf.ocr_scanned_pages','OCR scanned PDF pages',pdf.ocr_scanned_pages],
-   ['indexing.pdf.page_limit','Maximum PDF pages',pdf.page_limit],
-   ['indexing.images.enabled','Index images',images.enabled],
-   ['indexing.images.ocr','OCR indexed images',images.ocr],
-   ['indexing.images.captions','Generate image captions',images.captions],
-   ['indexing.images.min_file_bytes','Minimum image size (bytes)',images.min_file_bytes],
-   ['indexing.images.max_file_bytes','Maximum image size (bytes)',images.max_file_bytes],
-   ['indexing.images.min_dimension','Minimum image dimension',images.min_dimension],
-   ['indexing.images.batch_size','Image indexing batch size',images.batch_size],
-   ['indexing.images.excluded_directories','Image-excluded directories',(images.excluded_directories||[]).join(', ')],
-   ['models.inference_threads','Model inference threads',models.inference_threads],
-   ['resources.max_inference_threads','Maximum inference threads',resources.max_inference_threads],
-   ['models.ocr_printed','Printed OCR model',models.ocr_printed],
-   ['models.ocr_formula','Formula OCR model',models.ocr_formula],
-   ['answer.provider','Answer provider',answer.provider],
-   ['answer.endpoint','Ollama endpoint',answer.endpoint],
-   ['answer.model','Answer model',answer.model],
-   ['answer.retrieval_limit','Retrieved passages',answer.retrieval_limit],
-   ['answer.candidate_limit','Retrieval candidates',answer.candidate_limit],
-   ['answer.max_query_variants','Maximum query variants',answer.max_query_variants],
-   ['answer.min_query_chars','Minimum query length',answer.min_query_chars],
-   ['answer.context_chars_per_passage','Characters per passage',answer.context_chars_per_passage],
-   ['answer.context_window','Model context window',answer.context_window],
-   ['answer.max_output_tokens','Maximum output tokens',answer.max_output_tokens],
-   ['answer.temperature','Temperature',answer.temperature],
-   ['answer.top_p','Top-p',answer.top_p],
-   ['answer.repeat_penalty','Repeat penalty',answer.repeat_penalty],
-   ['answer.timeout_seconds','Generation timeout (seconds)',answer.timeout_seconds],
-   ['calendar.default_event_duration_mins','Default event duration (minutes)',calendar.default_event_duration_mins],
-   ['calendar.ics_globs','Calendar ICS paths',(calendar.ics_globs||[]).join(', ')],
-   ['calendar.evolution_db_globs','Evolution calendar database paths',(calendar.evolution_db_globs||[]).join(', ')],
-   ['watch.debounce_ms','Filesystem debounce (ms)',watch.debounce_ms],
-   ['watch.reconcile_interval_seconds','Filesystem reconcile interval (seconds)',watch.reconcile_interval_seconds],
-   ['watch.poll_interval_ms','Filesystem poll interval (ms)',watch.poll_interval_ms],
-   ['frontend.bind_address','Frontend bind address',frontend.bind_address],
-   ['frontend.auto_start','Start frontend automatically',frontend.auto_start],
-   ['web.enabled','Enable web indexing',web.enabled],
-   ['web.auto_index','Automatically capture articles',web.auto_index],
-   ['web.minimum_text_length','Minimum article text length',web.minimum_text_length],
-   ['web.minimum_paragraphs','Minimum article paragraphs',web.minimum_paragraphs],
-   ['web.track_visits','Track article visits',web.track_visits],
-   ['web.version_pages','Keep article versions',web.version_pages],
-   ['web.max_page_size_mb','Maximum article size (MB)',web.max_page_size_mb],
-   ['web.allow_domains','Allowed domains',(web.allow_domains||[]).join(', ')],
-   ['web.exclude_domains','Excluded domains',(web.exclude_domains||[]).join(', ')],
-   ['web.exclude_patterns','Excluded URL patterns',(web.exclude_patterns||[]).join(', ')],
-   ['conversations.enabled','Enable conversations',conversations.enabled],
-   ['conversations.capture_ai_chats','Capture AI conversations',conversations.capture_ai_chats]
-  ];
-  $('settingsFields').replaceChildren();
-  fields.forEach(([key,label,value])=>{
-   const row=document.createElement('div');row.className='setting';
-   const info=document.createElement('div'),strong=document.createElement('label'),help=document.createElement('small');
-   strong.textContent=label;help.textContent=key;info.append(strong,help);
-   const input=document.createElement('input'),isBoolean=typeof value==='boolean';
-   input.type=isBoolean?'checkbox':'text';
-   if(isBoolean)input.checked=value;else input.value=value??'';
-   const save=document.createElement('button');save.className='save';save.textContent='Save';
-   save.onclick=async()=>{
-    try{
-     const nextValue=isBoolean?input.checked:input.value;
-     await api('/api/settings',{method:'POST',body:JSON.stringify({key,value:nextValue})});
-     toast(label+' updated');
-    }catch(error){toast(error.message)}
-   };
-   const control=document.createElement('div');control.style.display='flex';control.style.gap='8px';control.append(input,save);
-   row.append(info,control);$('settingsFields').append(row);
-  });
- }catch(error){$('settingsFields').textContent=error.message}
-}
-async function loadModels(){try{const data=await api('/api/models');const picker=$('modelPicker');picker.replaceChildren();(data.models||[]).forEach(model=>{const option=document.createElement('option');option.value=model.name;option.textContent=model.name;picker.append(option)});picker.value=data.selected||'';if(!picker.options.length)picker.add(new Option('Configured model',''))}catch(error){$('modelPicker').replaceChildren(new Option('Configured model',''));$('modelPicker').title=error.message}}
-async function loadVisits(){try{const data=await api('/api/history?limit=200');const root=$('visitResults');root.replaceChildren();if(!data.visits.length){root.textContent='No saved page visits yet.';return}data.visits.forEach(visit=>{const row=document.createElement('div');row.className='result';const title=document.createElement('strong');title.textContent=visit.title;const link=document.createElement('a');link.href=visit.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent=visit.url;link.style.color='var(--accent)';const date=document.createElement('small');date.textContent=new Date(visit.visited_at*1000).toLocaleString();row.append(title,link,date);root.append(row)})}catch(error){toast(error.message)}}
-async function boot(){try{const health=await api('/api/health');$('modelLabel').textContent=health.model+' · local';$('status').textContent='Local service connected';await loadModels();await loadHistory();const params=new URLSearchParams(location.search);const id=params.get('conversation');const page=params.get('page');const ask=params.get('ask');if(id)await openConversation(id);else if(page){showView('search');await openWebPage(page)}else if(ask){await newConversation();await sendMessage(ask)}else {activeConversation=null;$('topTitle').textContent='Your knowledge, connected.';showView('chat')}}catch(error){$('status').textContent='Service unavailable';toast(error.message)}}
-/* ---------- UI layer (icons, sidebar, filters, grouped settings) ---------- */
-const app=$('app');
-const ico=n=>'<svg class="ic" aria-hidden="true"><use href="#i-'+n+'"/></svg>';
-function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
-function iconBtn(name,title,cls,fn){const b=el('button',cls||'');b.type='button';b.innerHTML=ico(name);b.title=title;b.setAttribute('aria-label',title);b.onclick=fn;return b}
-function showWelcome(h,p){$('messages').replaceChildren();$('messages').innerHTML='<div class="welcome"><div class="welcome-mark">⌬</div><h1>'+h+'</h1><p>'+p+'</p></div>'}
-try{if(localStorage.getItem('gsearch.sidebar')==='collapsed')app.classList.add('collapsed')}catch(e){}
-$('sideToggle').onclick=()=>{const c=app.classList.toggle('collapsed');try{localStorage.setItem('gsearch.sidebar',c?'collapsed':'open')}catch(e){}};
-$('menuBtn').onclick=()=>app.classList.toggle('open');$('scrim').onclick=()=>app.classList.remove('open');
-const _showView=showView;showView=function(name){_showView(name);app.classList.remove('open');const t={search:'Search',history:'Reading history',settings:'Settings'};if(t[name])$('topTitle').textContent=t[name]};
-$('prompt').addEventListener('input',e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,200)+'px'});
-$('composer').addEventListener('submit',()=>setTimeout(()=>{$('prompt').style.height=''},0));
-new MutationObserver(()=>{$('status').dataset.state=/unavailable/i.test($('status').textContent)?'bad':'ok'}).observe($('status'),{childList:true,characterData:true,subtree:true});
 
-/* chats list: pinned group, filter, AI-source chip (reads source/provider/ai/origin if the API sends one) */
-let chatsCache=[];
-async function loadHistory(){const data=await api('/api/conversations?limit=200');chatsCache=data.conversations||[];renderChats()}
-function renderChats(){const q=$('chatFilter').value.trim().toLowerCase(),root=$('history');root.replaceChildren();
- const list=chatsCache.filter(c=>(c.title||'').toLowerCase().includes(q));
- if(!list.length){root.append(el('div','empty-note',chatsCache.length?'No chats match.':'No chats yet. Start one with New chat.'));return}
- [['Pinned',list.filter(c=>c.pinned)],['Chats',list.filter(c=>!c.pinned)]].forEach(([name,items])=>{if(!items.length)return;root.append(el('div','section-label',name));items.forEach(c=>root.append(chatRow(c)))})}
-function chatRow(c){const row=el('div','conversation-row'+(c.id===activeConversation?' active':''));
- const b=el('button','conversation');b.title=c.title;b.onclick=()=>openConversation(c.id);b.append(el('span','ctitle',c.title));
- const src=c.source||c.provider||c.ai||c.origin;if(src&&!/^(gsearch|local)$/i.test(src))b.append(el('span','src-chip',src));
- const patch=body=>api('/api/conversations/'+encodeURIComponent(c.id),{method:'PATCH',body:JSON.stringify(body)});
- const acts=el('div','conversation-actions');
- acts.append(
-  iconBtn('pencil','Rename chat','',async ev=>{ev.stopPropagation();const t=prompt('Rename conversation',c.title);if(t===null)return;if(!t.trim()){toast('A conversation title cannot be empty.');return}try{await patch({title:t.trim()});await loadHistory();if(activeConversation===c.id)$('topTitle').textContent=t.trim()}catch(e){toast(e.message)}}),
-  iconBtn('pin',c.pinned?'Unpin chat':'Pin chat','',async ev=>{ev.stopPropagation();try{await patch({pinned:!c.pinned});await loadHistory()}catch(e){toast(e.message)}}),
-  iconBtn('trash','Delete chat','delete',async ev=>{ev.stopPropagation();if(!confirm('Delete “'+c.title+'” and all its messages? This cannot be undone.'))return;try{await api('/api/conversations/'+encodeURIComponent(c.id),{method:'DELETE'});if(activeConversation===c.id){activeConversation=null;showWelcome('Your knowledge, connected.','Start a new conversation whenever you are ready.');$('topTitle').textContent='New conversation'}await loadHistory()}catch(e){toast(e.message)}}));
- row.append(b,acts);return row}
-$('chatFilter').oninput=renderChats;
-const _openConversation=openConversation;openConversation=async function(id){await _openConversation(id);const c=chatsCache.find(x=>x.id===id);if(c)$('topTitle').textContent=c.title};
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-/* reading history: day groups, site tiles, filter */
-let visitsCache=[];
-function dayLabel(d){const t=new Date(),y=new Date(Date.now()-864e5);if(d.toDateString()===t.toDateString())return'Today';if(d.toDateString()===y.toDateString())return'Yesterday';return d.toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'})}
-async function loadVisits(){try{const data=await api('/api/history?limit=200');visitsCache=data.visits||[];renderVisits()}catch(e){toast(e.message)}}
-function renderVisits(){const q=$('visitFilter').value.trim().toLowerCase(),root=$('visitResults');root.replaceChildren();
- const list=visitsCache.filter(v=>((v.title||'')+' '+v.url).toLowerCase().includes(q));
- if(!list.length){root.append(el('div','empty',visitsCache.length?'No visits match your filter.':'No saved page visits yet. Pages you read with the Good Search Capture extension will appear here.'));return}
- let day='';list.forEach(v=>{const d=new Date(v.visited_at*1000),lab=dayLabel(d);if(lab!==day){day=lab;root.append(el('h3','day',lab))}
-  let host='',path='';try{const u=new URL(v.url);host=u.hostname.replace(/^www\./,'');path=u.pathname==='/'?'':u.pathname}catch(e){}
-  const a=el('a','visit');a.href=v.url;a.target='_blank';a.rel='noopener noreferrer';
-  const body=el('div','vbody');body.append(el('div','vt',v.title||v.url),el('div','vh',host+path));
-  a.append(el('div','fav',(host[0]||'?').toUpperCase()),body,el('span','vtime',d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})));root.append(a)})}
-$('visitFilter').oninput=renderVisits;
+  <!-- Safe DOM Templates (populated exclusively with textContent) -->
+  <template id="tpl-result-row">
+    <div class="result-row" role="option" tabindex="-1">
+      <div class="result-head">
+        <span class="result-title"></span>
+        <span class="kind-badge"></span>
+      </div>
+      <div class="result-path"></div>
+      <div class="result-snippet"></div>
+      <div class="result-foot"></div>
+    </div>
+  </template>
 
-/* settings: group by section, filter box, Save highlights only when a value changed */
-const _loadSettings=loadSettings;
-loadSettings=async function(){await _loadSettings();enhanceSettings()};
-function enhanceSettings(){const root=$('settingsFields'),rows=[...root.querySelectorAll('.setting')];if(!rows.length)return;
- const names={paths:'Locations',search:'Search',indexing:'Indexing',models:'Models',resources:'Resources',answer:'Answers',calendar:'Calendar',watch:'File watching',frontend:'Interface',web:'Web capture',conversations:'Conversations'};
- let last='';rows.forEach(row=>{const key=row.querySelector('small').textContent,g=key.split('.')[0];
-  if(g!==last){last=g;const h=el('h3','group',names[g]||g);h.dataset.g=g;row.before(h)}
-  row.dataset.g=g;row.dataset.q=(key+' '+row.querySelector('label').textContent).toLowerCase();
-  const input=row.querySelector('input'),save=row.querySelector('.save');
-  const dirty=()=>save.classList.add('dirty');input.addEventListener('input',dirty);input.addEventListener('change',dirty);
-  save.addEventListener('click',()=>setTimeout(()=>save.classList.remove('dirty'),400))});
- const f=el('input','filter');f.id='settingFilter';f.type='search';f.placeholder='Filter settings';f.setAttribute('aria-label','Filter settings');root.prepend(f);
- f.oninput=()=>{const q=f.value.trim().toLowerCase();const shown={};rows.forEach(r=>{const ok=!q||r.dataset.q.includes(q);r.hidden=!ok;if(ok)shown[r.dataset.g]=1});root.querySelectorAll('h3.group').forEach(h=>h.hidden=!shown[h.dataset.g])}}
+  <template id="tpl-preview-meta">
+    <span class="meta-chip"><span class="meta-k"></span><strong class="meta-v"></strong></span>
+  </template>
 
-/* ---------- shortcuts, resizable sidebar ---------- */
-const MAC=/Mac|iPhone|iPad/.test(navigator.platform),MOD=MAC?'⌘':'Ctrl',ALT=MAC?'⌥':'Alt';
-const mobile=()=>matchMedia('(max-width:720px)').matches;
-function saveSidebar(){try{localStorage.setItem('gsearch.sidebar',app.classList.contains('collapsed')?'collapsed':'open')}catch(e){}}
-function toggleSidebar(force){if(mobile()){app.classList.toggle('open',force===undefined?undefined:force);return}const c=app.classList.toggle('collapsed',force===undefined?undefined:!force);saveSidebar()}
-$('sideToggle').onclick=()=>toggleSidebar();
-document.querySelector('.brand').onclick=()=>{if(app.classList.contains('collapsed'))toggleSidebar(true)};
-const go=v=>document.querySelector('[data-view="'+v+'"]').click();
-const keyHints=[['newChat','New chat',ALT+' N'],['[data-view=search]','Search knowledge',MOD+' K'],['[data-view=history]','Reading history',ALT+' H'],['[data-view=settings]','Settings',ALT+' ,'],['#sideToggle','Collapse sidebar',MOD+' B']];
-keyHints.forEach(([sel,name,keys])=>{const b=sel[0]==='['||sel[0]==='#'?document.querySelector(sel):$(sel);b.title=name+' ('+keys+')';b.append(el('span','kbd',keys.replace(' ','')))});
-const sheet=el('div','sheet-bg');sheet.innerHTML='<div class="sheet" role="dialog" aria-label="Keyboard shortcuts"><h3>Keyboard shortcuts</h3>'+[[MOD+' B  or  [','Collapse or expand the sidebar'],[MOD+' K','Search knowledge'],[ALT+' N','New chat'],[ALT+' H','Reading history'],[ALT+' ,','Settings'],[ALT+' F','Filter chats'],['/','Focus the message box'],['?','Show this list'],['Esc','Close panels']].map(r=>'<div class="row"><span>'+r[1]+'</span><span class="kbd">'+r[0]+'</span></div>').join('')+'<div class="foot">Drag the sidebar edge to resize it. Double-click the edge to reset.</div></div>';
-sheet.onclick=e=>{if(e.target===sheet)sheet.classList.remove('open')};document.body.append(sheet);
-const typing=t=>t&&(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)||t.isContentEditable);
-addEventListener('keydown',e=>{const mod=e.ctrlKey||e.metaKey;
- if(e.key==='Escape'){if(sheet.classList.contains('open')){sheet.classList.remove('open');return}if(app.classList.contains('open')){app.classList.remove('open');return}if(typing(e.target)&&e.target!==$('prompt'))e.target.blur();return}
- if(mod&&!e.altKey&&!e.shiftKey&&e.code==='KeyB'){e.preventDefault();toggleSidebar();return}
- if(mod&&!e.altKey&&!e.shiftKey&&e.code==='KeyK'){e.preventDefault();go('search');$('searchInput').focus();$('searchInput').select();return}
- if(mod&&e.key==='/'){e.preventDefault();sheet.classList.toggle('open');return}
- if(e.altKey&&!mod&&!e.shiftKey){const m={KeyN:()=>$('newChat').click(),KeyH:()=>go('history'),Comma:()=>go('settings'),KeyF:()=>{toggleSidebar(true);$('chatFilter').focus()}}[e.code];if(m){e.preventDefault();m()}return}
- if(!mod&&!e.altKey&&!typing(e.target)){
-  if(e.key==='['){e.preventDefault();toggleSidebar()}
-  else if(e.key==='/'){e.preventDefault();showView('chat');$('prompt').focus()}
-  else if(e.key==='?'){e.preventDefault();sheet.classList.toggle('open')}}});
+  <template id="tpl-source-card">
+    <button class="source-card" type="button">
+      <div class="source-card-head">
+        <span class="kind-badge source-id"></span>
+        <span class="source-name"></span>
+      </div>
+      <div class="source-card-path"></div>
+      <div class="source-card-snippet"></div>
+    </button>
+  </template>
 
-/* drag the edge to resize; drag far left to collapse; double-click resets */
-const rz=el('div','resizer');rz.title='Drag to resize · double-click to reset';app.append(rz);
-try{const w=+localStorage.getItem('gsearch.sidebarW');if(w>=220&&w<=480)app.style.setProperty('--sw-open',w+'px')}catch(e){}
-let dragging=false;
-rz.onpointerdown=e=>{dragging=true;rz.setPointerCapture(e.pointerId);app.classList.add('resizing')};
-rz.onpointermove=e=>{if(!dragging)return;if(e.clientX<150){app.classList.add('collapsed')}else{app.classList.remove('collapsed');app.style.setProperty('--sw-open',Math.max(220,Math.min(480,e.clientX))+'px')}};
-rz.onpointerup=()=>{dragging=false;app.classList.remove('resizing');saveSidebar();try{const w=parseInt(app.style.getPropertyValue('--sw-open'));if(w)localStorage.setItem('gsearch.sidebarW',w)}catch(e){}};
-rz.ondblclick=()=>{app.style.removeProperty('--sw-open');app.classList.remove('collapsed');saveSidebar();try{localStorage.removeItem('gsearch.sidebarW')}catch(e){}};
+  <template id="tpl-conversation-row">
+    <div class="conversation-row">
+      <button class="conversation-btn" type="button"></button>
+      <div class="conversation-actions">
+        <button class="btn ghost sm pin-btn" type="button">Pin</button>
+        <button class="btn ghost sm del-btn" type="button">Del</button>
+      </div>
+    </div>
+  </template>
 
-/* ---------- new chat without a network round-trip; hover-to-peek sidebar ---------- */
-function startChat(){activeConversation=null;showWelcome('What are we looking for?','Ask a question and Good Search will retrieve relevant passages from your local index.');$('topTitle').textContent='New chat';showView('chat');renderChats();$('prompt').value='';$('prompt').style.height='';$('prompt').focus()}
-$('newChat').onclick=startChat;
-const _newConversation=newConversation;
-newConversation=async function(){try{return await _newConversation()}catch(e){toast('Could not create a chat: '+e.message);throw e}};
-let peekT;const sb=document.querySelector('.sidebar');
-sb.addEventListener('mouseenter',()=>{if(mobile()||!app.classList.contains('collapsed')||app.classList.contains('resizing'))return;clearTimeout(peekT);peekT=setTimeout(()=>app.classList.add('peek'),120)});
-sb.addEventListener('mouseleave',()=>{clearTimeout(peekT);peekT=setTimeout(()=>app.classList.remove('peek'),160)});
-const _toggleSidebar=toggleSidebar;
-function syncToggle(){const c=app.classList.contains('collapsed');document.querySelector('#sideToggle .label').textContent=c?'Pin sidebar open':'Collapse sidebar'}
-toggleSidebar=function(f){app.classList.remove('peek');_toggleSidebar(f);syncToggle()};
-syncToggle();
+  <template id="tpl-message">
+    <article class="message">
+      <div class="avatar"></div>
+      <div class="message-body">
+        <div class="message-role"></div>
+        <div class="message-content rag-answer"></div>
+        <div class="sources-list"></div>
+      </div>
+    </article>
+  </template>
 
-boot();
-</script>
+  <template id="tpl-visit-row">
+    <a class="visit-row" target="_blank" rel="noopener noreferrer">
+      <div>
+        <div class="visit-title"></div>
+        <div class="result-path visit-url"></div>
+      </div>
+      <span class="result-path visit-time"></span>
+    </a>
+  </template>
+
+  <template id="tpl-setting-row">
+    <div class="setting-row">
+      <div>
+        <label class="setting-label"></label>
+        <small class="setting-key"></small>
+      </div>
+      <div class="setting-ctrl">
+        <input class="setting-input">
+        <button class="btn sm setting-save" type="button">Save</button>
+      </div>
+    </div>
+  </template>
+
+  <script type="module" src="/assets/js/render.js"></script>
 </body>
 </html>

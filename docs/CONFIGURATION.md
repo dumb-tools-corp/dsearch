@@ -1,15 +1,15 @@
-# Good Search configuration
+# dsearch configuration
 
-Good Search uses one validated TOML configuration for its CLI, daemon, local HTTP service, web frontend and integrations.
+dsearch uses one validated TOML configuration for its CLI, daemon, local HTTP service, web frontend and integrations.
 
-The default file is `~/.config/gsearch/config.toml`. Override the location with `GSEARCH_CONFIG`, or set `XDG_CONFIG_HOME` to change the parent configuration directory. If the file does not exist, Good Search uses built-in defaults. It does not write a configuration file automatically.
+The default file is `~/.config/dsearch/config.toml`. Override the location with `DSEARCH_CONFIG`, or set `XDG_CONFIG_HOME` to change the parent configuration directory. If the file does not exist, dsearch uses built-in defaults. It does not write a configuration file automatically.
 
 Create a starter file and inspect effective settings:
 
 ~~~sh
-gsearch config init
-gsearch config show
-gsearch config path
+dsearch config init
+dsearch config show
+dsearch config path
 ~~~
 
 ## Example
@@ -74,12 +74,12 @@ reconcile_interval_seconds = 60
 poll_interval_ms = 150
 ~~~
 
-Paths support normal TOML strings. Use absolute paths or paths relative to the home directory; Good Search expands a leading `~` in configured search roots, state directories and model directories.
+Paths support normal TOML strings. Use absolute paths or paths relative to the home directory; dsearch expands a leading `~` in configured search roots, state directories and model directories.
 
 ## Configuration groups
 
 - `paths.roots`: directories scanned by one-shot sync and the daemon.
-- `paths.state_dir` and `paths.models_dir`: index/cache and model storage.
+- `paths.state_dir` and `paths.models_dir`: index/cache (default `~/.local/state/dsearch`, or `$XDG_STATE_HOME/dsearch`) and model storage (default `~/.local/share/dsearch/models`, or `$XDG_DATA_HOME/dsearch/models`).
 - `search.*`: result count, hidden files, scan depth, scan cap and excluded directory names/extensions.
 - `indexing.pdf.*`: PDF page indexing, scanned-page OCR and page limits.
 - `indexing.images.*`: standalone image indexing, printed OCR, optional captioning, size/dimension thresholds, batch size and skipped directories.
@@ -92,19 +92,19 @@ Paths support normal TOML strings. Use absolute paths or paths relative to the h
 - `conversations.*`: conversation indexing and browser conversation capture.
 - `calendar.*`: calendar globs and default event duration.
 
-Good Search does not claim to extract every arbitrary embedded image object from otherwise text-based PDFs. The PDF image setting controls OCR of scanned/image-only pages. Embedded-object extraction would be a separate feature.
+dsearch does not claim to extract every arbitrary embedded image object from otherwise text-based PDFs. The PDF image setting controls OCR of scanned/image-only pages. Embedded-object extraction would be a separate feature.
 
 ## Updating settings
 
 Edit TOML directly, or use the validated setter for common options:
 
 ~~~sh
-gsearch config set answer.model qwen3.5:2b-q4_K_M
-gsearch config set answer.retrieval_limit 8
-gsearch config set indexing.pdf.ocr_scanned_pages true
-gsearch config set indexing.images.enabled true
-gsearch config set indexing.embeddings_enabled true
-gsearch config set paths.roots '["/home/me/Documents", "/home/me/Notes"]'
+dsearch config set answer.model qwen3.5:2b-q4_K_M
+dsearch config set answer.retrieval_limit 8
+dsearch config set indexing.pdf.ocr_scanned_pages true
+dsearch config set indexing.images.enabled true
+dsearch config set indexing.embeddings_enabled true
+dsearch config set paths.roots '["/home/me/Documents", "/home/me/Notes"]'
 ~~~
 
 For list settings, pass a JSON array or a comma-separated list. `config set` writes the configuration file and refuses unknown keys. `config show` displays effective settings after validation and environment overrides.
@@ -113,14 +113,14 @@ Legacy environment overrides remain supported for state/model directories, seman
 
 ## Client and launcher integration
 
-All clients should use Good Search's own configuration rather than duplicating model names, RAG limits, search limits or indexing environment variables. For example:
+All clients should use dsearch's own configuration rather than duplicating model names, RAG limits, search limits or indexing environment variables. For example:
 
-- `gsearch query QUESTION`
-- `gsearch answer QUESTION`
-- `gsearch index sync`
-- `gsearch index sync-images`
+- `dsearch query QUESTION`
+- `dsearch answer QUESTION`
+- `dsearch index sync`
+- `dsearch index sync-images`
 
-A desktop launcher may read `gsearch config show` to display effective settings and use `gsearch config set` to change supported values. This is not specific to Quickshell; any shell, launcher or application can follow the same contract.
+A desktop launcher may read `dsearch config show` to display effective settings and use `dsearch config set` to change supported values. This is not specific to Quickshell; any shell, launcher or application can follow the same contract.
 
 ## Fixed implementation boundaries
 

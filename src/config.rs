@@ -11,6 +11,8 @@ pub struct AppConfig {
     pub cache_txt: PathBuf,
     pub rev_file: PathBuf,
     pub img_lock_path: PathBuf,
+    pub daemon_pid_path: PathBuf,
+    pub daemon_state_path: PathBuf,
     pub models_dir: PathBuf,
     pub search_roots: Vec<PathBuf>,
     pub ics_globs: Vec<String>,
@@ -20,12 +22,12 @@ pub struct AppConfig {
     pub inference_threads: usize,
     pub image_batch_size: usize,
     pub pdf_page_limit: usize,
-    pub settings: GoodSearchSettings,
+    pub settings: DsearchSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GoodSearchSettings {
+pub struct DsearchSettings {
     pub paths: PathsConfig,
     pub search: SearchConfig,
     pub indexing: IndexingConfig,
@@ -99,6 +101,18 @@ pub struct ModelsConfig {
 #[serde(default)]
 pub struct ResourceConfig {
     pub max_inference_threads: usize,
+    /// Unload idle embedding and SmolVLM models from RAM after this many seconds (0 = never).
+    pub model_idle_timeout_seconds: u64,
+    /// Maximum concurrent OCR / embedding workers.
+    pub max_workers: usize,
+    /// POSIX nice priority for background indexing/ML workers (0..=19).
+    pub nice_level: i32,
+    /// Put background indexing/ML workers in Linux IDLE IO scheduling class.
+    pub ionice_idle: bool,
+    /// Pause heavy ML tasks (OCR, captions, dense embeddings) when running on battery.
+    pub pause_on_battery: bool,
+    /// Pause heavy ML tasks when 1-minute load average per CPU core exceeds this threshold (0.0 = disabled).
+    pub max_cpu_load_per_core: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,7 +220,7 @@ fn default_evolution_globs(home: &Path) -> Vec<String> {
     )]
 }
 
-impl Default for GoodSearchSettings {
+impl Default for DsearchSettings {
     fn default() -> Self {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -337,6 +351,12 @@ impl Default for ResourceConfig {
     fn default() -> Self {
         Self {
             max_inference_threads: 2,
+            model_idle_timeout_seconds: 300,
+            max_workers: 1,
+            nice_level: 19,
+            ionice_idle: true,
+            pause_on_battery: true,
+            max_cpu_load_per_core: 0.85,
         }
     }
 }
@@ -390,8 +410,23 @@ impl Default for WebConfig {
             version_pages: true,
             max_page_size_mb: 10,
             allow_domains: Vec::new(),
-            exclude_domains: vec!["paypal.com".into(),"stripe.com".into(),"chase.com".into(),"bankofamerica.com".into(),"wellsfargo.com".into(),"accounts.google.com".into(),"login.microsoftonline.com".into()],
-            exclude_patterns: vec!["*://*/login*".into(),"*://*/signin*".into(),"*://*/checkout*".into(),"*://*/payment*".into(),"*://*/account*".into(),"*://*/settings*".into()],
+            exclude_domains: vec![
+                "paypal.com".into(),
+                "stripe.com".into(),
+                "chase.com".into(),
+                "bankofamerica.com".into(),
+                "wellsfargo.com".into(),
+                "accounts.google.com".into(),
+                "login.microsoftonline.com".into(),
+            ],
+            exclude_patterns: vec![
+                "*://*/login*".into(),
+                "*://*/signin*".into(),
+                "*://*/checkout*".into(),
+                "*://*/payment*".into(),
+                "*://*/account*".into(),
+                "*://*/settings*".into(),
+            ],
         }
     }
 }
@@ -425,41 +460,41 @@ impl AppConfig {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let config_path = env::var_os("GSEARCH_CONFIG")
+        let config_path = env::var_os("DSEARCH_CONFIG")
             .map(PathBuf::from)
             .or_else(|| {
                 env::var_os("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
-                    .map(|p| p.join("gsearch/config.toml"))
+                    .map(|p| p.join("dsearch/config.toml"))
             })
-            .unwrap_or_else(|| home.join(".config/gsearch/config.toml"));
+            .unwrap_or_else(|| home.join(".config/dsearch/config.toml"));
 
         let mut settings = if config_path.is_file() {
             let raw = fs::read_to_string(&config_path)
                 .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
-            toml::from_str::<GoodSearchSettings>(&raw)
+            toml::from_str::<DsearchSettings>(&raw)
                 .map_err(|e| format!("invalid {}: {e}", config_path.display()))?
         } else {
-            GoodSearchSettings::default()
+            DsearchSettings::default()
         };
 
         // Environment variables remain supported as explicit, temporary overrides.
-        if let Some(value) = env::var_os("GSEARCH_STATE_DIR") {
+        if let Some(value) = env::var_os("DSEARCH_STATE_DIR") {
             settings.paths.state_dir = Some(value.into());
         }
-        if let Some(value) = env::var_os("GSEARCH_MODELS_DIR") {
+        if let Some(value) = env::var_os("DSEARCH_MODELS_DIR") {
             settings.paths.models_dir = Some(value.into());
         }
-        if let Ok(value) = env::var("GSEARCH_EMBEDDINGS") {
+        if let Ok(value) = env::var("DSEARCH_EMBEDDINGS") {
             settings.indexing.embeddings_enabled =
                 matches!(value.as_str(), "1") || value.eq_ignore_ascii_case("true");
         }
-        if let Ok(raw) = env::var("GSEARCH_INFERENCE_THREADS") {
+        if let Ok(raw) = env::var("DSEARCH_INFERENCE_THREADS") {
             if let Ok(value) = raw.parse::<usize>() {
                 settings.models.inference_threads = value;
             }
         }
-        if let Ok(raw) = env::var("GSEARCH_IMAGE_BATCH_SIZE") {
+        if let Ok(raw) = env::var("DSEARCH_IMAGE_BATCH_SIZE") {
             if let Ok(value) = raw.parse::<usize>() {
                 settings.indexing.images.batch_size = value;
             }
@@ -469,13 +504,43 @@ impl AppConfig {
                 settings.calendar.default_event_duration_mins = value;
             }
         }
-        if let Ok(raw) = env::var("GSEARCH_CAPTIONS") {
+        if let Ok(raw) = env::var("DSEARCH_CAPTIONS") {
             settings.indexing.images.captions = raw == "1" || raw.eq_ignore_ascii_case("true");
         }
-        if let Ok(raw) = env::var("GSEARCH_PDF_PAGE_LIMIT") {
+        if let Ok(raw) = env::var("DSEARCH_PDF_PAGE_LIMIT") {
             if let Ok(value) = raw.parse::<usize>() {
                 settings.indexing.pdf.page_limit = value;
             }
+        }
+        if let Ok(raw) = env::var("DSEARCH_MODEL_IDLE_TIMEOUT") {
+            if let Ok(value) = raw.parse::<u64>() {
+                settings.resources.model_idle_timeout_seconds = value;
+            }
+        }
+        if let Ok(raw) = env::var("DSEARCH_MAX_WORKERS") {
+            if let Ok(value) = raw.parse::<usize>() {
+                settings.resources.max_workers = value;
+            }
+        }
+        if let Ok(raw) = env::var("DSEARCH_PAUSE_ON_BATTERY") {
+            settings.resources.pause_on_battery = raw == "1" || raw.eq_ignore_ascii_case("true");
+        }
+        if let Ok(raw) = env::var("DSEARCH_MAX_CPU_LOAD") {
+            if let Ok(value) = raw.parse::<f64>() {
+                settings.resources.max_cpu_load_per_core = value;
+            }
+        }
+
+        settings.resources.model_idle_timeout_seconds =
+            settings.resources.model_idle_timeout_seconds.min(86_400);
+        settings.resources.max_workers = settings.resources.max_workers.clamp(1, 8);
+        settings.resources.nice_level = settings.resources.nice_level.clamp(0, 19);
+        if !settings.resources.max_cpu_load_per_core.is_finite() {
+            settings.resources.max_cpu_load_per_core =
+                ResourceConfig::default().max_cpu_load_per_core;
+        } else {
+            settings.resources.max_cpu_load_per_core =
+                settings.resources.max_cpu_load_per_core.clamp(0.0, 10.0);
         }
 
         settings.models.inference_threads = settings
@@ -529,13 +594,23 @@ impl AppConfig {
             .state_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .unwrap_or_else(|| home.join(".local/state/quickshell-launcher"));
+            .or_else(|| {
+                env::var_os("XDG_STATE_HOME")
+                    .map(PathBuf::from)
+                    .map(|p| p.join("dsearch"))
+            })
+            .unwrap_or_else(|| home.join(".local/state/dsearch"));
         let models_dir = settings
             .paths
             .models_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .unwrap_or_else(|| home.join(".local/share/gsearch/models"));
+            .or_else(|| {
+                env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .map(|p| p.join("dsearch/models"))
+            })
+            .unwrap_or_else(|| home.join(".local/share/dsearch/models"));
         let default_event_duration_mins = settings.calendar.default_event_duration_mins.max(1);
         let ics_globs = settings.calendar.ics_globs.clone();
         let evolution_db_globs = settings.calendar.evolution_db_globs.clone();
@@ -546,6 +621,8 @@ impl AppConfig {
             cache_txt: state_dir.join("file-index.txt"),
             rev_file: state_dir.join("index.rev"),
             img_lock_path: state_dir.join("image-sync.pid"),
+            daemon_pid_path: state_dir.join("daemon.pid"),
+            daemon_state_path: state_dir.join("daemon-state.json"),
             models_dir,
             search_roots,
             ics_globs,
@@ -561,10 +638,10 @@ impl AppConfig {
     }
 
     pub fn default_toml() -> std::result::Result<String, String> {
-        toml::to_string_pretty(&GoodSearchSettings::default()).map_err(|e| e.to_string())
+        toml::to_string_pretty(&DsearchSettings::default()).map_err(|e| e.to_string())
     }
 
-    pub fn write_settings(&self, settings: &GoodSearchSettings) -> std::result::Result<(), String> {
+    pub fn write_settings(&self, settings: &DsearchSettings) -> std::result::Result<(), String> {
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -579,7 +656,7 @@ mod tests {
 
     #[test]
     fn partial_toml_preserves_unmentioned_defaults() {
-        let settings: GoodSearchSettings =
+        let settings: DsearchSettings =
             toml::from_str("[answer]\nmodel = \"qwen3.5:2b-q4_K_M\"\n").unwrap();
         assert_eq!(settings.answer.model, "qwen3.5:2b-q4_K_M");
         assert!(settings.indexing.pdf.enabled);
@@ -592,7 +669,7 @@ mod tests {
 
     #[test]
     fn default_configuration_is_local_and_resource_bounded() {
-        let settings = GoodSearchSettings::default();
+        let settings = DsearchSettings::default();
         assert_eq!(settings.answer.provider, "ollama");
         assert_eq!(settings.answer.endpoint, "http://127.0.0.1:11434");
         assert_eq!(settings.models.inference_threads, 2);

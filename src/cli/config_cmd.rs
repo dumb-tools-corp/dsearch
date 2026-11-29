@@ -1,5 +1,5 @@
-use crate::config::{AppConfig, GoodSearchSettings};
-use crate::error::{GoodSearchError, Result};
+use crate::config::{AppConfig, DsearchSettings};
+use crate::error::{DsearchError, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ fn parse_bool(value: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(GoodSearchError::InvalidInput(format!(
+        _ => Err(DsearchError::InvalidInput(format!(
             "expected boolean, got '{value}'"
         ))),
     }
@@ -44,11 +44,11 @@ fn parse_list(value: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn set_value(settings: &mut GoodSearchSettings, key: &str, value: &str) -> Result<()> {
+fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<()> {
     macro_rules! number {
         ($ty:ty) => {
             value.parse::<$ty>().map_err(|_| {
-                GoodSearchError::InvalidInput(format!("invalid value for {key}: {value}"))
+                DsearchError::InvalidInput(format!("invalid value for {key}: {value}"))
             })?
         };
     }
@@ -83,6 +83,16 @@ fn set_value(settings: &mut GoodSearchSettings, key: &str, value: &str) -> Resul
         "models.inference_threads" => settings.models.inference_threads = number!(usize),
         "resources.max_inference_threads" => {
             settings.resources.max_inference_threads = number!(usize)
+        }
+        "resources.model_idle_timeout_seconds" => {
+            settings.resources.model_idle_timeout_seconds = number!(u64)
+        }
+        "resources.max_workers" => settings.resources.max_workers = number!(usize),
+        "resources.nice_level" => settings.resources.nice_level = number!(i32),
+        "resources.ionice_idle" => settings.resources.ionice_idle = parse_bool(value)?,
+        "resources.pause_on_battery" => settings.resources.pause_on_battery = parse_bool(value)?,
+        "resources.max_cpu_load_per_core" => {
+            settings.resources.max_cpu_load_per_core = number!(f64)
         }
         "models.ocr_printed" => settings.models.ocr_printed = value.to_string(),
         "models.ocr_formula" => settings.models.ocr_formula = value.to_string(),
@@ -140,7 +150,7 @@ fn set_value(settings: &mut GoodSearchSettings, key: &str, value: &str) -> Resul
             settings.conversations.capture_ai_chats = parse_bool(value)?
         }
         _ => {
-            return Err(GoodSearchError::InvalidInput(format!(
+            return Err(DsearchError::InvalidInput(format!(
                 "unknown or non-writable config key: {key}"
             )))
         }
@@ -167,7 +177,7 @@ pub fn run(args: ConfigArgs, cfg: &AppConfig) -> Result<()> {
         ConfigAction::Path => println!("{}", cfg.config_path.display()),
         ConfigAction::Init => {
             if cfg.config_path.exists() {
-                return Err(GoodSearchError::Config(format!(
+                return Err(DsearchError::Config(format!(
                     "{} already exists; edit it instead of overwriting it",
                     cfg.config_path.display()
                 )));
@@ -175,7 +185,7 @@ pub fn run(args: ConfigArgs, cfg: &AppConfig) -> Result<()> {
             if let Some(parent) = cfg.config_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let contents = AppConfig::default_toml().map_err(GoodSearchError::Config)?;
+            let contents = AppConfig::default_toml().map_err(DsearchError::Config)?;
             std::fs::write(&cfg.config_path, contents)?;
             println!(
                 "{}",
@@ -187,15 +197,15 @@ pub fn run(args: ConfigArgs, cfg: &AppConfig) -> Result<()> {
             // This prevents temporary service overrides from being written back to disk.
             let mut settings = if cfg.config_path.is_file() {
                 let raw = std::fs::read_to_string(&cfg.config_path)?;
-                toml::from_str::<GoodSearchSettings>(&raw).map_err(|error| {
-                    GoodSearchError::Config(format!("invalid {}: {error}", cfg.config_path.display()))
+                toml::from_str::<DsearchSettings>(&raw).map_err(|error| {
+                    DsearchError::Config(format!("invalid {}: {error}", cfg.config_path.display()))
                 })?
             } else {
-                GoodSearchSettings::default()
+                DsearchSettings::default()
             };
             set_value(&mut settings, &key, &value)?;
             cfg.write_settings(&settings)
-                .map_err(GoodSearchError::Config)?;
+                .map_err(DsearchError::Config)?;
             println!(
                 "{}",
                 json!({
@@ -216,7 +226,7 @@ mod tests {
 
     #[test]
     fn setter_updates_nested_model_and_indexing_values() {
-        let mut settings = GoodSearchSettings::default();
+        let mut settings = DsearchSettings::default();
         set_value(&mut settings, "answer.model", "qwen3.5:2b-q4_K_M").unwrap();
         set_value(&mut settings, "indexing.pdf.ocr_scanned_pages", "false").unwrap();
         set_value(
@@ -233,7 +243,7 @@ mod tests {
 
     #[test]
     fn setter_rejects_unknown_keys_and_invalid_booleans() {
-        let mut settings = GoodSearchSettings::default();
+        let mut settings = DsearchSettings::default();
         assert!(set_value(&mut settings, "answer.unknown", "value").is_err());
         assert!(set_value(&mut settings, "indexing.pdf.enabled", "sometimes").is_err());
     }

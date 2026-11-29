@@ -1,6 +1,6 @@
 # Local model setup
 
-Good Search reads model locations and resource settings from `~/.config/gsearch/config.toml`. Set `paths.models_dir` to override the default `~/.local/share/gsearch/models` directory. See [Configuration](CONFIGURATION.md).
+dsearch reads model locations and resource settings from `~/.config/dsearch/config.toml`. Set `paths.models_dir` to override the default `~/.local/share/dsearch/models` directory. See [Configuration](CONFIGURATION.md).
 
 Install the current Rust OCR models with:
 
@@ -30,7 +30,7 @@ models/
 
 The Rust PP-OCR adapter loads both stages from their directories. Texo loads
 only when a formula OCR request is made. The model files are not bundled into
-the Good Search binary and no network access is performed during inference.
+the dsearch binary and no network access is performed during inference.
 
 ## Current support boundary
 
@@ -47,45 +47,45 @@ the Good Search binary and no network access is performed during inference.
 - Hybrid search fuses lexical, document-vector, and visual-vector candidates with reciprocal-rank fusion.
 
 Model weights retain their upstream licences. PP-OCR is Apache-2.0; Texo is
-AGPL-3.0-only. Good Search itself is AGPL-3.0-only.
+AGPL-3.0-only. dsearch itself is AGPL-3.0-only.
 
 ## Optional semantic embeddings and image captions
 
-Semantic indexing is opt-in so a normal Good Search sync does not download models or
+Semantic indexing is opt-in so a normal dsearch sync does not download models or
 spend CPU time unexpectedly.
 
-Set `indexing.embeddings_enabled = true` in Good Search configuration, or run `gsearch config set indexing.embeddings_enabled true`, to enable:
+Set `indexing.embeddings_enabled = true` in dsearch configuration, or run `dsearch config set indexing.embeddings_enabled true`, to enable:
 - Quantized all-MiniLM-L6-v2 for document text vectors (384 dimensions).
 - CLIP ViT-B/32 text and vision encoders for a shared image/text space (512 dimensions).
 
 Both run locally through FastEmbed/ONNX Runtime with a maximum of two inference
-threads. Models are cached below `$GSEARCH_MODELS_DIR/embeddings/fastembed`.
-Run `gsearch index embed` once to backfill an existing index. Future syncs automatically maintain vectors while the setting remains enabled. Use `gsearch query "..." --semantic` to combine lexical, document-vector and
-cross-modal image retrieval with reciprocal-rank fusion. Use `gsearch query --image ./query.png` for image-to-image retrieval. First use downloads the
+threads. Models are cached below `$DSEARCH_MODELS_DIR/embeddings/fastembed`.
+Run `dsearch index embed` once to backfill an existing index. Future syncs automatically maintain vectors while the setting remains enabled. Use `dsearch query "..." --semantic` to combine lexical, document-vector and
+cross-modal image retrieval with reciprocal-rank fusion. Use `dsearch query --image ./query.png` for image-to-image retrieval. First use downloads the
 selected model files; subsequent inference is offline.
 
 For free-form image descriptions, build with the optional Rust-native Candle SmolVLM
-backend and enable it explicitly with `indexing.images.captions = true` in Good Search configuration:
+backend and enable it explicitly with `indexing.images.captions = true` in dsearch configuration:
 
 ```sh
 cargo build --release --features image-captioning
-FFAI_CACHE="$GSEARCH_MODELS_DIR/argus/cache" gsearch index sync-images
+FFAI_CACHE="$DSEARCH_MODELS_DIR/argus/cache" dsearch index sync-images
 ```
 
-The manifest is included in Good Search and copied into
-`$GSEARCH_MODELS_DIR/argus` on first use. Fetch the checkpoint into the same
+The manifest is included in dsearch and copied into
+`$DSEARCH_MODELS_DIR/argus` on first use. Fetch the checkpoint into the same
 local model tree before enabling captions:
 
 ```sh
 cargo install ffai-cli
-FFAI_CACHE="$GSEARCH_MODELS_DIR/argus/cache" ffai models --fetch smolvlm-256m-instruct
+FFAI_CACHE="$DSEARCH_MODELS_DIR/argus/cache" ffai models --fetch smolvlm-256m-instruct
 ```
 
 Captioning is disabled by default because its working memory is substantially
 larger than OCR or embedding inference. The model is loaded only inside the
 image-sync process. CLIP vectors remain the primary visual retrieval signal;
 generated captions are optional searchable metadata, not a replacement for
-embeddings. `gsearch doctor` reports model availability, SQLite integrity,
+embeddings. `dsearch doctor` reports model availability, SQLite integrity,
 queue state, embedding counts, recent worker latency/RSS, and active resource
 ceilings.
 

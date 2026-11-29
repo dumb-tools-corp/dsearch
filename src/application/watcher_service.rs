@@ -1,9 +1,13 @@
 use crate::adapters::fs::inotify::{FsChangeEvent, LinuxInotifyWatcher};
+use crate::application::resources::{
+    apply_background_priority, unix_now, write_daemon_state, DaemonRuntimeState,
+};
 use crate::application::sync_service::{rewrite_compat_from_db, SyncService};
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::ports::repository::IndexRepository;
 use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,12 +39,47 @@ impl<'a> WatcherService<'a> {
     }
 
     pub fn serve_forever(&mut self, running: Arc<AtomicBool>) -> Result<()> {
+        apply_background_priority(
+            self.cfg.settings.resources.nice_level,
+            self.cfg.settings.resources.ionice_idle,
+        );
+        fs::create_dir_all(&self.cfg.state_dir)?;
+        let pid = std::process::id();
+        let started_at = unix_now();
+        let _ = fs::write(&self.cfg.daemon_pid_path, pid.to_string());
+
+        let mut models_unloaded_total: u64 = 0;
+        let write_state = |unloaded: u64| {
+            let guard = self.sync_service.heavy_ml_guard();
+            write_daemon_state(
+                &self.cfg.daemon_state_path,
+                &DaemonRuntimeState {
+                    pid,
+                    started_at,
+                    last_heartbeat: unix_now(),
+                    paused: guard.paused,
+                    pause_reason: guard.reason,
+                    active_workers: self.sync_service.active_workers(),
+                    max_workers: self.cfg.settings.resources.max_workers,
+                    model_idle_timeout_seconds: self
+                        .cfg
+                        .settings
+                        .resources
+                        .model_idle_timeout_seconds,
+                    models_unloaded_total: unloaded,
+                },
+            );
+        };
+        write_state(models_unloaded_total);
+
         // Initial startup sync ensures DB & inode_map match disk.
         self.sync_service.sync(self.spawn_images)?;
         let mut last_reconcile_at = Instant::now();
+        let mut last_maintenance_at = Instant::now();
         let debounce_window = Duration::from_millis(self.cfg.settings.watch.debounce_ms);
         let reconcile_interval =
             Duration::from_secs(self.cfg.settings.watch.reconcile_interval_seconds);
+        let maintenance_interval = Duration::from_secs(5);
 
         let mut pending_renames: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
         let mut pending_deletes: HashSet<(PathBuf, bool)> = HashSet::new();
@@ -51,6 +90,13 @@ impl<'a> WatcherService<'a> {
             let events = self
                 .watcher
                 .poll_events(self.cfg.settings.watch.poll_interval_ms as i32)?;
+
+            if last_maintenance_at.elapsed() >= maintenance_interval {
+                let unloaded = self.sync_service.unload_idle_models() as u64;
+                models_unloaded_total = models_unloaded_total.saturating_add(unloaded);
+                write_state(models_unloaded_total);
+                last_maintenance_at = Instant::now();
+            }
 
             // inotify is a fast path, not a source of truth. Reconcile periodically to
             // recover from queue overflow, missed events, unavailable roots at startup,
@@ -117,6 +163,7 @@ impl<'a> WatcherService<'a> {
             }
         }
 
+        let _ = fs::remove_file(&self.cfg.daemon_pid_path);
         Ok(())
     }
 }

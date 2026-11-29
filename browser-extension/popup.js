@@ -4,7 +4,7 @@ const ids = ["enabled", "captureArticles", "captureChats"];
   ids.forEach(id => { document.getElementById(id).checked = !!values[id]; });
   document.getElementById("excludedHosts").value = (values.excludedHosts || []).join(", ");
   document.getElementById("apiBase").value = values.apiBase;
-  document.getElementById("apiToken").placeholder = values.apiToken ? "Token saved. Enter a new one to replace it." : "Paste token from gsearch --print-api-token";
+  document.getElementById("apiToken").placeholder = values.apiToken ? "Token saved. Enter a new one to replace it." : "Paste token from dsearch --print-api-token";
 })();
 ids.forEach(id => document.getElementById(id).addEventListener("change", async event => {
   await chrome.storage.local.set({ [id]: event.target.checked });
@@ -24,7 +24,7 @@ document.getElementById("capture").addEventListener("click", async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   try {
     const result = await chrome.tabs.sendMessage(tab.id, { type: "CAPTURE_NOW" });
-    status.textContent = result?.ok ? "Capture requested. Check Good Search search." : (result?.error || "Nothing could be captured.");
+    status.textContent = result?.ok ? "Capture requested. Check dsearch search." : (result?.error || "Nothing could be captured.");
   } catch (error) {
     status.textContent = "This page cannot be captured: " + error.message;
   }
@@ -44,7 +44,7 @@ document.getElementById("importHistory").addEventListener("click", async () => {
 
 document.getElementById("apiBase").addEventListener("change", async event => {
   await chrome.storage.local.set({ apiBase: event.target.value.trim() || "http://127.0.0.1:17891" });
-  document.getElementById("status").textContent = "Good Search service address saved.";
+  document.getElementById("status").textContent = "dsearch service address saved.";
 });
 
 
@@ -53,18 +53,18 @@ document.getElementById("pair").addEventListener("click", async () => {
   const token = document.getElementById("apiToken").value.trim();
   const apiBase = (document.getElementById("apiBase").value.trim() || "http://127.0.0.1:17891").replace(/\/$/, "");
   if (!token) { status.textContent = "Enter the API token first."; return; }
-  status.textContent = "Checking Good Search token…";
+  status.textContent = "Checking dsearch token…";
   try {
     const response = await fetch(apiBase + "/api/settings", {
       cache: "no-store",
       headers: { "Authorization": "Bearer " + token }
     });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || "Good Search rejected this token.");
+    if (!response.ok) throw new Error(body.error || "dsearch rejected this token.");
     await chrome.storage.local.set({ apiToken: token, apiBase });
     document.getElementById("apiToken").value = "";
     document.getElementById("apiToken").placeholder = "Token saved.";
-    status.textContent = "Paired with Good Search successfully.";
+    status.textContent = "Paired with dsearch successfully.";
   } catch (error) {
     status.textContent = "Pairing failed: " + error.message;
   }
@@ -77,13 +77,13 @@ document.getElementById("ignoreSite").addEventListener("click", async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.url || !/^https?:/.test(tab.url)) throw new Error("This tab has no website domain to ignore.");
     const { apiBase = "http://127.0.0.1:17891", apiToken = "" } = await chrome.storage.local.get({ apiBase: "http://127.0.0.1:17891", apiToken: "" });
-    if (!apiToken) throw new Error("Pair the extension with Good Search first.");
+    if (!apiToken) throw new Error("Pair the extension with dsearch first.");
     const response = await fetch(String(apiBase).replace(/\/$/, "") + "/api/rules/ignore", {
       method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + apiToken },
       body: JSON.stringify({ url: tab.url })
     });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || "Good Search could not update its rules.");
+    if (!response.ok) throw new Error(body.error || "dsearch could not update its rules.");
     status.textContent = "Ignored " + body.domain + " and its subdomains.";
   } catch (error) { status.textContent = "Could not ignore site: " + error.message; }
 });

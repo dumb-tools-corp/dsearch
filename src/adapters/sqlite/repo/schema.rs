@@ -1,0 +1,97 @@
+use crate::error::Result;
+use rusqlite::Connection;
+
+pub(super) const SCHEMA_VERSION: i32 = 7;
+
+pub(super) fn init_schema(conn: &Connection) -> Result<()> {
+    let ver: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if ver < SCHEMA_VERSION {
+        // Additive migrations preserve the user's existing index and OCR cache.
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS files (
+            path TEXT PRIMARY KEY,
+            mtime INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            is_dir INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS inode_map (
+            path TEXT PRIMARY KEY,
+            dev INTEGER NOT NULL,
+            ino INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_inode_dev_ino ON inode_map(dev, ino);
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+            path UNINDEXED,
+            title,
+            body,
+            tokenize='porter unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS doc_terms (
+            path TEXT NOT NULL,
+            term TEXT NOT NULL,
+            tf_w REAL NOT NULL,
+            PRIMARY KEY (path, term)
+        );
+        CREATE TABLE IF NOT EXISTS term_postings (
+            term TEXT NOT NULL,
+            path TEXT NOT NULL,
+            weight REAL NOT NULL,
+            PRIMARY KEY (term, path)
+        );
+        CREATE TABLE IF NOT EXISTS idf_stats (
+            term TEXT PRIMARY KEY,
+            idf REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS doc_meta (
+            path TEXT PRIMARY KEY,
+            has_body INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS image_cache (
+            path TEXT PRIMARY KEY,
+            mtime INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            ocr_text TEXT NOT NULL DEFAULT '',
+            caption_text TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS content_hashes (
+            path TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
+            size INTEGER NOT NULL, mtime INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pdf_pages (
+            path TEXT NOT NULL, page_no INTEGER NOT NULL,
+            content_hash TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+            preview_path TEXT NOT NULL DEFAULT '', PRIMARY KEY(path, page_no)
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS pdf_pages_fts USING fts5(
+            path UNINDEXED, page_no UNINDEXED, body, tokenize='unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS embedding_vectors (
+            path TEXT NOT NULL, model_id TEXT NOT NULL, modality TEXT NOT NULL,
+            dimensions INTEGER NOT NULL, vector BLOB NOT NULL,
+            content_hash TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            PRIMARY KEY(path, model_id, modality)
+        );
+        CREATE INDEX IF NOT EXISTS idx_embedding_model_modality
+            ON embedding_vectors(model_id, modality);
+        CREATE TABLE IF NOT EXISTS worker_metrics (
+            metric_id INTEGER PRIMARY KEY,
+            task TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            rss_bytes INTEGER NOT NULL,
+            items INTEGER NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE INDEX IF NOT EXISTS idx_worker_metrics_created
+            ON worker_metrics(created_at DESC);
+        CREATE TABLE IF NOT EXISTS model_jobs (
+            job_id INTEGER PRIMARY KEY, path TEXT NOT NULL, task TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(path, task)
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_jobs_status ON model_jobs(status, updated_at);",
+    )?;
+    Ok(())
+}

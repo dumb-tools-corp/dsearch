@@ -1,4 +1,4 @@
-use crate::error::{GoodSearchError, Result};
+use crate::error::{DsearchError, Result};
 use crate::ports::desktop::DesktopEnvironment;
 use std::fs::File;
 use std::io::Write;
@@ -18,7 +18,7 @@ impl DesktopEnvironment for HyprlandDesktop {
             .stdout(Stdio::from(out_file))
             .status()?;
         if !status.success() {
-            return Err(GoodSearchError::ExternalTool("cliphist decode failed".into()));
+            return Err(DsearchError::ExternalTool("cliphist decode failed".into()));
         }
         Ok(())
     }
@@ -33,7 +33,7 @@ impl DesktopEnvironment for HyprlandDesktop {
         }
         let status = child.wait()?;
         if !status.success() {
-            return Err(GoodSearchError::ExternalTool("wl-copy failed".into()));
+            return Err(DsearchError::ExternalTool("wl-copy failed".into()));
         }
         Ok(())
     }
@@ -57,7 +57,7 @@ impl DesktopEnvironment for HyprlandDesktop {
                 "-u",
                 urgency,
                 "-a",
-                "Quickshell OCR",
+                "dsearch OCR",
                 "-i",
                 "accessories-character-map",
                 title,
@@ -115,7 +115,7 @@ impl DesktopEnvironment for HyprlandDesktop {
             return Ok(());
         }
 
-        Err(GoodSearchError::ExternalTool(
+        Err(DsearchError::ExternalTool(
             "No default calendar application found (xdg-mime query default text/calendar is empty)"
                 .into(),
         ))

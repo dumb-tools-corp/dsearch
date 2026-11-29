@@ -1,3 +1,4 @@
+use crate::domain::search::ranker::ScoreBreakdown;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,15 @@ pub struct SearchHit {
     /// Pre-rendered PNG of the matching PDF page, when one exists.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preview: String,
+    /// File modification timestamp (Unix seconds), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    /// File size in bytes, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Detailed TF-IDF / BM25 / vector ranking breakdown (populated for `--explain`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<ScoreBreakdown>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

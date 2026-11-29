@@ -595,6 +595,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -993,6 +1002,36 @@ name = "downcast-rs"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
+
+[[package]]
+name = "dsearch"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "clap_complete",
+ "ctrlc",
+ "fastembed",
+ "ffai-argus",
+ "ffai-core",
+ "ffai-media",
+ "glob",
+ "libc",
+ "pure-onnx-ocr",
+ "quick-xml",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "texo-ocr",
+ "thiserror 2.0.21",
+ "tiny_http",
+ "toml",
+ "url",
+ "walkdir",
+ "zip 2.6.1",
+]
 
 [[package]]
 name = "dyn-clone"
@@ -1762,35 +1801,6 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "good-search"
-version = "0.2.0"
-dependencies = [
- "blake3",
- "chrono",
- "chrono-tz",
- "clap",
- "ctrlc",
- "fastembed",
- "ffai-argus",
- "ffai-core",
- "ffai-media",
- "glob",
- "libc",
- "pure-onnx-ocr",
- "quick-xml",
- "rusqlite",
- "serde",
- "serde_json",
- "texo-ocr",
- "thiserror 2.0.21",
- "tiny_http",
- "toml",
- "url",
- "walkdir",
- "zip 2.6.1",
-]
 
 [[package]]
 name = "hyper"

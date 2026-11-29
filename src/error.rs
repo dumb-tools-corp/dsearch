@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum GoodSearchError {
+pub enum DsearchError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -21,4 +21,4 @@ pub enum GoodSearchError {
     ExternalTool(String),
 }
 
-pub type Result<T> = std::result::Result<T, GoodSearchError>;
+pub type Result<T> = std::result::Result<T, DsearchError>;

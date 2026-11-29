@@ -1,4 +1,7 @@
 use crate::adapters::ml::embeddings::{CLIP_MODEL_ID, TEXT_MODEL_ID};
+use crate::application::resources::{
+    apply_background_priority, evaluate_heavy_ml_pause, ResourceGuardStatus, WorkerThrottle,
+};
 use crate::config::AppConfig;
 use crate::domain::document::{
     compose_image_body, CachedImage, FileEntry, IndexStats, SyncSummary,
@@ -26,6 +29,7 @@ pub struct SyncService<'a> {
     ocr: &'a dyn OcrProvider,
     captioner: &'a dyn CaptionProvider,
     embeddings: &'a dyn EmbeddingProvider,
+    throttle: WorkerThrottle,
 }
 
 impl<'a> SyncService<'a> {
@@ -38,6 +42,7 @@ impl<'a> SyncService<'a> {
         captioner: &'a dyn CaptionProvider,
         embeddings: &'a dyn EmbeddingProvider,
     ) -> Self {
+        let throttle = WorkerThrottle::new(cfg.settings.resources.max_workers);
         Self {
             cfg,
             repo,
@@ -46,7 +51,22 @@ impl<'a> SyncService<'a> {
             ocr,
             captioner,
             embeddings,
+            throttle,
         }
+    }
+
+    pub fn unload_idle_models(&self) -> usize {
+        self.embeddings.unload_idle_models()
+            + self.ocr.unload_idle_models()
+            + self.captioner.unload_idle_captioner()
+    }
+
+    pub fn heavy_ml_guard(&self) -> ResourceGuardStatus {
+        evaluate_heavy_ml_pause(&self.cfg.settings.resources, &self.cfg.state_dir)
+    }
+
+    pub fn active_workers(&self) -> usize {
+        self.throttle.active_count()
     }
 
     pub fn sync(&self, spawn_images: bool) -> Result<SyncSummary> {
@@ -103,6 +123,8 @@ impl<'a> SyncService<'a> {
         // Phase 3: Index new or modified entries
         let mut updated = 0usize;
         let mut pending_images = 0usize;
+        let ml_guard = self.heavy_ml_guard();
+        let allow_heavy_ml = !ml_guard.paused;
 
         for entry in &entries {
             let p_str = entry.path.to_string_lossy().to_string();
@@ -143,7 +165,7 @@ impl<'a> SyncService<'a> {
                         && !self.repo.has_embedding(&p_str, TEXT_MODEL_ID, "text")?;
                     clip_missing || text_missing
                 } else if is_pdf {
-                    // Existing PDF text is backfilled by gsearch index embed.
+                    // Existing PDF text is backfilled by dsearch index embed.
                     // Do not mistake a missing vector for a reason to rerun Poppler/OCR.
                     false
                 } else {
@@ -186,7 +208,8 @@ impl<'a> SyncService<'a> {
                         let terms = extract_doc_terms(title, &ic.ocr_text, &ic.caption_text);
                         self.repo
                             .upsert_document(entry, title, &body, has_body, &terms)?;
-                        if self.cfg.embeddings_enabled {
+                        if allow_heavy_ml && self.cfg.embeddings_enabled {
+                            let _permit = self.throttle.acquire();
                             if !body.trim().is_empty() {
                                 match self.embeddings.embed_document(&body) {
                                     Ok(vector) => {
@@ -201,7 +224,7 @@ impl<'a> SyncService<'a> {
                                         }
                                     }
                                     Err(error) => eprintln!(
-                                        "gsearch: image text embedding failed for {p_str}: {error}"
+                                        "dsearch: image text embedding failed for {p_str}: {error}"
                                     ),
                                 }
                             }
@@ -218,7 +241,7 @@ impl<'a> SyncService<'a> {
                                     }
                                 }
                                 Err(error) => eprintln!(
-                                    "gsearch: image embedding failed for {p_str}: {error}"
+                                    "dsearch: image embedding failed for {p_str}: {error}"
                                 ),
                             }
                         }
@@ -277,7 +300,9 @@ impl<'a> SyncService<'a> {
                         if page_text.trim().is_empty()
                             && self.cfg.settings.indexing.pdf.ocr_scanned_pages
                             && !preview_path.is_empty()
+                            && allow_heavy_ml
                         {
+                            let _permit = self.throttle.acquire();
                             match self.ocr.ocr_boxes(Path::new(&preview_path)) {
                                 Ok(boxes) => {
                                     page_text = boxes
@@ -288,7 +313,7 @@ impl<'a> SyncService<'a> {
                                 }
                                 Err(error) => {
                                     eprintln!(
-                                        "gsearch: PDF page OCR failed for {p_str} page {page_no}: {error}"
+                                        "dsearch: PDF page OCR failed for {p_str} page {page_no}: {error}"
                                     );
                                     extraction_failed = true;
                                 }
@@ -335,7 +360,8 @@ impl<'a> SyncService<'a> {
                 let terms = extract_doc_terms(title, &body, "");
                 self.repo
                     .upsert_document(entry, title, &body, has_body, &terms)?;
-                if self.cfg.embeddings_enabled && has_body {
+                if allow_heavy_ml && self.cfg.embeddings_enabled && has_body {
+                    let _permit = self.throttle.acquire();
                     match self.embeddings.embed_document(&body) {
                         Ok(vector) => {
                             if let Some(hash) = current_hash.as_deref() {
@@ -349,7 +375,7 @@ impl<'a> SyncService<'a> {
                             }
                         }
                         Err(error) => {
-                            eprintln!("gsearch: document embedding failed for {p_str}: {error}")
+                            eprintln!("dsearch: document embedding failed for {p_str}: {error}")
                         }
                     }
                 }
@@ -370,11 +396,12 @@ impl<'a> SyncService<'a> {
 
         write_compat_files(&self.cfg.cache_txt, &self.cfg.rev_file, &entries)?;
 
-        let bg_spawned = if spawn_images && pending_images > 0 {
+        let bg_spawned = if spawn_images && pending_images > 0 && allow_heavy_ml {
             self.spawn_background_image_sync()
         } else {
             false
         };
+        let _ = self.unload_idle_models();
 
         Ok(SyncSummary {
             total: entries.len(),
@@ -390,6 +417,17 @@ impl<'a> SyncService<'a> {
         if !self.cfg.settings.indexing.images.enabled {
             return Ok(json!({ "status": "disabled", "processed": 0 }).to_string());
         }
+        let guard = self.heavy_ml_guard();
+        if guard.paused {
+            return Ok(json!({
+                "status": "paused",
+                "reason": guard.reason,
+                "on_battery": guard.on_battery,
+                "load_per_core": guard.load_per_core,
+                "processed": 0
+            })
+            .to_string());
+        }
         if self.is_image_sync_running() {
             return Ok(json!({ "status": "already_running" }).to_string());
         }
@@ -398,9 +436,10 @@ impl<'a> SyncService<'a> {
         fs::write(&self.cfg.img_lock_path, std::process::id().to_string())?;
 
         let run_result = (|| -> Result<usize> {
-            unsafe {
-                libc::nice(19);
-            }
+            apply_background_priority(
+                self.cfg.settings.resources.nice_level,
+                self.cfg.settings.resources.ionice_idle,
+            );
 
             let entries = self.scanner.scan(
                 self.cfg.settings.search.scan_max_depth,
@@ -463,6 +502,10 @@ impl<'a> SyncService<'a> {
 
             let mut processed = 0usize;
             for batch in queue.chunks(self.cfg.image_batch_size) {
+                if self.heavy_ml_guard().paused {
+                    break;
+                }
+                let _permit = self.throttle.acquire();
                 let batch_started = Instant::now();
                 let mut claimed = HashSet::new();
                 for (entry, need_ocr, _) in batch {
@@ -502,7 +545,7 @@ impl<'a> SyncService<'a> {
                     // and successful caption so one failed model cannot block retrieval.
                     let ocr_failed = *need_ocr && !ocr_map.contains_key(&p_str);
                     if ocr_failed {
-                        eprintln!("gsearch: image OCR failed; leaving {} pending", p_str);
+                        eprintln!("dsearch: image OCR failed; leaving {} pending", p_str);
                     }
                     let ocr_txt = if *need_ocr && !ocr_failed {
                         ocr_map.get(&p_str).cloned().unwrap_or_default()
@@ -545,7 +588,7 @@ impl<'a> SyncService<'a> {
                                     &hash,
                                 )?,
                                 Err(error) => eprintln!(
-                                    "gsearch: image text embedding failed for {p_str}: {error}"
+                                    "dsearch: image text embedding failed for {p_str}: {error}"
                                 ),
                             }
                         }
@@ -558,7 +601,7 @@ impl<'a> SyncService<'a> {
                                 &hash,
                             )?,
                             Err(error) => {
-                                eprintln!("gsearch: image embedding failed for {p_str}: {error}")
+                                eprintln!("dsearch: image embedding failed for {p_str}: {error}")
                             }
                         }
                     }
@@ -751,7 +794,7 @@ mod integration_tests {
     impl EmbeddingProvider for FixtureModels {
         fn embed_document(&self, text: &str) -> Result<Vec<f32>> {
             if text.trim().is_empty() {
-                return Err(crate::error::GoodSearchError::InvalidInput("empty".into()));
+                return Err(crate::error::DsearchError::InvalidInput("empty".into()));
             }
             Ok(vec![1.0, 0.0, 0.0])
         }
@@ -766,17 +809,17 @@ mod integration_tests {
     struct UnavailableEmbeddings;
     impl EmbeddingProvider for UnavailableEmbeddings {
         fn embed_document(&self, _text: &str) -> Result<Vec<f32>> {
-            Err(crate::error::GoodSearchError::ExternalTool(
+            Err(crate::error::DsearchError::ExternalTool(
                 "embedding model unavailable".into(),
             ))
         }
         fn embed_clip_text(&self, _text: &str) -> Result<Vec<f32>> {
-            Err(crate::error::GoodSearchError::ExternalTool(
+            Err(crate::error::DsearchError::ExternalTool(
                 "CLIP model unavailable".into(),
             ))
         }
         fn embed_image(&self, _path: &Path) -> Result<Vec<f32>> {
-            Err(crate::error::GoodSearchError::ExternalTool(
+            Err(crate::error::DsearchError::ExternalTool(
                 "image model unavailable".into(),
             ))
         }
@@ -805,8 +848,7 @@ mod integration_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("gsearch-e2e-{}-{nonce}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("dsearch-e2e-{}-{nonce}", std::process::id()));
         let state = root.join("state");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -825,6 +867,9 @@ mod integration_tests {
         let models = FixtureModels {
             ocr_attempts: AtomicUsize::new(0),
         };
+        let mut settings = crate::config::DsearchSettings::default();
+        settings.resources.pause_on_battery = false;
+        settings.resources.max_cpu_load_per_core = 0.0;
         let cfg = AppConfig {
             config_path: state.join("config.toml"),
             state_dir: state.clone(),
@@ -832,6 +877,8 @@ mod integration_tests {
             cache_txt: state.join("files.txt"),
             rev_file: state.join("index.rev"),
             img_lock_path: state.join("images.pid"),
+            daemon_pid_path: state.join("daemon.pid"),
+            daemon_state_path: state.join("daemon-state.json"),
             models_dir: root.join("models"),
             search_roots: vec![root.clone()],
             ics_globs: Vec::new(),
@@ -841,7 +888,7 @@ mod integration_tests {
             inference_threads: 2,
             image_batch_size: 2,
             pdf_page_limit: 50,
-            settings: crate::config::GoodSearchSettings::default(),
+            settings,
         };
         let repo = SqliteIndexRepository::open(&cfg.db_path).unwrap();
         let service =

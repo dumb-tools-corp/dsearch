@@ -204,12 +204,22 @@ impl KnowledgeStore {
 
     pub fn delete_conversation(&self, conversation_id: &str) -> rusqlite::Result<bool> {
         let conn = self.connect()?;
-        Ok(conn.execute("DELETE FROM conversations WHERE id=?1", params![conversation_id])? > 0)
+        Ok(conn.execute(
+            "DELETE FROM conversations WHERE id=?1",
+            params![conversation_id],
+        )? > 0)
     }
 
-    pub fn delete_message(&self, conversation_id: &str, message_id: &str) -> rusqlite::Result<bool> {
+    pub fn delete_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> rusqlite::Result<bool> {
         let conn = self.connect()?;
-        Ok(conn.execute("DELETE FROM messages WHERE id=?1 AND conversation_id=?2 AND role='assistant'", params![message_id, conversation_id])? > 0)
+        Ok(conn.execute(
+            "DELETE FROM messages WHERE id=?1 AND conversation_id=?2 AND role='assistant'",
+            params![message_id, conversation_id],
+        )? > 0)
     }
 
     pub fn get_messages(&self, conversation_id: &str) -> rusqlite::Result<Vec<StoredMessage>> {
@@ -683,7 +693,7 @@ mod tests {
 
     fn test_store(name: &str) -> KnowledgeStore {
         let path = std::env::temp_dir().join(format!(
-            "gsearch-knowledge-{name}-{}-{}.sqlite",
+            "dsearch-knowledge-{name}-{}-{}.sqlite",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -696,7 +706,9 @@ mod tests {
         let first = store.create_conversation("First").unwrap();
         let second = store.create_conversation("Second").unwrap();
 
-        assert!(store.update_conversation(&second, Some("Renamed second"), Some(true)).unwrap());
+        assert!(store
+            .update_conversation(&second, Some("Renamed second"), Some(true))
+            .unwrap());
         let conversations = store.list_conversations(10).unwrap();
         assert_eq!(conversations[0].id, second);
         assert_eq!(conversations[0].title, "Renamed second");
@@ -704,7 +716,9 @@ mod tests {
         assert_eq!(conversations[1].id, first);
         assert!(!conversations[1].pinned);
 
-        store.append_message(&second, "user", "A message to cascade", None).unwrap();
+        store
+            .append_message(&second, "user", "A message to cascade", None)
+            .unwrap();
         assert!(store.delete_conversation(&second).unwrap());
         assert!(store.get_messages(&second).unwrap().is_empty());
         assert!(!store.delete_conversation(&second).unwrap());
@@ -726,7 +740,9 @@ mod tests {
         let store = test_store("regenerate-message");
         let id = store.create_conversation("Regenerate").unwrap();
         store.append_message(&id, "user", "Question", None).unwrap();
-        let answer = store.append_message(&id, "assistant", "Old answer", Some("model")).unwrap();
+        let answer = store
+            .append_message(&id, "assistant", "Old answer", Some("model"))
+            .unwrap();
         assert!(store.delete_message(&id, &answer).unwrap());
         let messages = store.get_messages(&id).unwrap();
         assert_eq!(messages.len(), 1);

@@ -3,6 +3,9 @@ use crate::adapters::fs::text_extract::CompositeTextExtractor;
 use crate::adapters::ml::embeddings::{FastEmbedProvider, CLIP_MODEL_ID, TEXT_MODEL_ID};
 use crate::adapters::ml::rust_ocr::RustOcrProvider;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
+use crate::application::resources::{
+    apply_background_priority, evaluate_heavy_ml_pause, WorkerThrottle,
+};
 use crate::application::sync_service::SyncService;
 use crate::config::AppConfig;
 use crate::domain::document::is_image_extension;
@@ -54,14 +57,21 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
     let extractor = CompositeTextExtractor {
         images: cfg.settings.indexing.images.clone(),
     };
-    let ml = RustOcrProvider::new(
+    let idle_timeout =
+        std::time::Duration::from_secs(cfg.settings.resources.model_idle_timeout_seconds);
+    let ml = RustOcrProvider::with_idle_timeout(
         cfg.models_dir.clone(),
         cfg.inference_threads,
         cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
+        idle_timeout,
     );
-    let embeddings = FastEmbedProvider::new(cfg.models_dir.clone(), cfg.inference_threads);
+    let embeddings = FastEmbedProvider::with_idle_timeout(
+        cfg.models_dir.clone(),
+        cfg.inference_threads,
+        idle_timeout,
+    );
     let service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &ml, &embeddings);
     match args.action {
         IndexAction::Sync { no_images } => {
@@ -73,8 +83,29 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
             println!("{result}");
         }
         IndexAction::Embed { limit } => {
+            let guard = evaluate_heavy_ml_pause(&cfg.settings.resources, &cfg.state_dir);
+            if guard.paused {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "paused",
+                        "reason": guard.reason,
+                        "on_battery": guard.on_battery,
+                        "load_per_core": guard.load_per_core,
+                        "documents": 0,
+                        "images": 0,
+                        "failed": 0
+                    })
+                );
+                return Ok(());
+            }
+            apply_background_priority(
+                cfg.settings.resources.nice_level,
+                cfg.settings.resources.ionice_idle,
+            );
+            let throttle = WorkerThrottle::new(cfg.settings.resources.max_workers);
             let (documents, images, failed) =
-                embed_existing(&repo, &extractor, &embeddings, limit)?;
+                embed_existing(&repo, &extractor, &embeddings, &throttle, cfg, limit)?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -111,6 +142,8 @@ fn embed_existing(
     repo: &dyn IndexRepository,
     extractor: &dyn TextExtractor,
     embeddings: &dyn EmbeddingProvider,
+    throttle: &WorkerThrottle,
+    cfg: &AppConfig,
     limit: usize,
 ) -> Result<(usize, usize, usize)> {
     let mut documents = 0usize;
@@ -118,6 +151,9 @@ fn embed_existing(
     let mut failed = 0usize;
     let mut after = String::new();
     loop {
+        if evaluate_heavy_ml_pause(&cfg.settings.resources, &cfg.state_dir).paused {
+            break;
+        }
         if limit > 0 && documents + images >= limit {
             break;
         }
@@ -135,13 +171,14 @@ fn embed_existing(
             if repo.has_embedding(path, TEXT_MODEL_ID, "text")? {
                 continue;
             }
+            let _permit = throttle.acquire();
             match embeddings.embed_document(body) {
                 Ok(vector) => {
                     repo.upsert_embedding(path, TEXT_MODEL_ID, "text", &vector, hash)?;
                     documents += 1;
                 }
                 Err(error) => {
-                    eprintln!("gsearch: text embedding failed for {path}: {error}");
+                    eprintln!("dsearch: text embedding failed for {path}: {error}");
                     failed += 1;
                 }
             }
@@ -171,6 +208,10 @@ fn embed_existing(
             {
                 continue;
             }
+            if evaluate_heavy_ml_pause(&cfg.settings.resources, &cfg.state_dir).paused {
+                break;
+            }
+            let _permit = throttle.acquire();
             match embeddings.embed_image(image_path) {
                 Ok(vector) => {
                     let hash = file_hash(image_path)?;
@@ -178,7 +219,7 @@ fn embed_existing(
                     images += 1;
                 }
                 Err(error) => {
-                    eprintln!("gsearch: image embedding failed for {path}: {error}");
+                    eprintln!("dsearch: image embedding failed for {path}: {error}");
                     failed += 1;
                 }
             }

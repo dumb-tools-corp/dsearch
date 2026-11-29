@@ -33,14 +33,21 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
     let extractor = CompositeTextExtractor {
         images: cfg.settings.indexing.images.clone(),
     };
-    let ml = RustOcrProvider::new(
+    let idle_timeout =
+        std::time::Duration::from_secs(cfg.settings.resources.model_idle_timeout_seconds);
+    let ml = RustOcrProvider::with_idle_timeout(
         cfg.models_dir.clone(),
         cfg.inference_threads,
         cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
+        idle_timeout,
     );
-    let embeddings = FastEmbedProvider::new(cfg.models_dir.clone(), cfg.inference_threads);
+    let embeddings = FastEmbedProvider::with_idle_timeout(
+        cfg.models_dir.clone(),
+        cfg.inference_threads,
+        idle_timeout,
+    );
     let sync_service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &ml, &embeddings);
     let mut watcher = LinuxInotifyWatcher::new(
         cfg.search_roots.clone(),

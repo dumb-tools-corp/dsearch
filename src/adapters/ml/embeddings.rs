@@ -3,14 +3,15 @@
 //! Document retrieval uses quantized MiniLM. Cross-modal image retrieval uses
 //! the matching CLIP ViT-B/32 text and vision towers, which share one vector
 //! space. No model is loaded until an embedding operation is requested.
-use crate::error::{GoodSearchError, Result};
+use crate::application::resources::IdleSlot;
+use crate::error::{DsearchError, Result};
 use crate::ports::extractor::EmbeddingProvider;
 use fastembed::{
     EmbeddingModel, ImageEmbedding, ImageEmbeddingModel, ImageInitOptions, TextEmbedding,
     TextInitOptions,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const TEXT_MODEL_ID: &str = "all-minilm-l6-v2-q";
 pub const CLIP_MODEL_ID: &str = "clip-vit-b32";
@@ -20,78 +21,93 @@ const MAX_DOCUMENT_CHUNKS: usize = 8;
 pub struct FastEmbedProvider {
     cache_dir: PathBuf,
     threads: usize,
-    text: OnceLock<std::result::Result<Mutex<TextEmbedding>, String>>,
-    clip_text: OnceLock<std::result::Result<Mutex<TextEmbedding>, String>>,
-    clip_image: OnceLock<std::result::Result<Mutex<ImageEmbedding>, String>>,
+    text: IdleSlot<TextEmbedding>,
+    clip_text: IdleSlot<TextEmbedding>,
+    clip_image: IdleSlot<ImageEmbedding>,
 }
 
 impl FastEmbedProvider {
+    #[allow(dead_code)]
     pub fn new(models_dir: PathBuf, threads: usize) -> Self {
+        Self::with_idle_timeout(models_dir, threads, Duration::from_secs(300))
+    }
+
+    pub fn with_idle_timeout(models_dir: PathBuf, threads: usize, idle_timeout: Duration) -> Self {
         Self {
             cache_dir: models_dir.join("embeddings").join("fastembed"),
             threads,
-            text: OnceLock::new(),
-            clip_text: OnceLock::new(),
-            clip_image: OnceLock::new(),
+            text: IdleSlot::new(idle_timeout),
+            clip_text: IdleSlot::new(idle_timeout),
+            clip_image: IdleSlot::new(idle_timeout),
         }
     }
 
-    fn text_model(&self) -> Result<&Mutex<TextEmbedding>> {
-        self.text
-            .get_or_init(|| {
-                TextEmbedding::try_new(
-                    TextInitOptions::new(EmbeddingModel::AllMiniLML6V2Q)
-                        .with_cache_dir(self.cache_dir.join("text-minilm"))
-                        .with_intra_threads(self.threads)
-                        .with_show_download_progress(true),
-                )
-                .map(Mutex::new)
-                .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| GoodSearchError::ExternalTool(format!("MiniLM embedding model: {e}")))
+    pub fn unload_idle_at(&self, now: Instant) -> usize {
+        let mut unloaded = 0;
+        if self.text.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        if self.clip_text.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        if self.clip_image.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        unloaded
     }
 
-    fn clip_text_model(&self) -> Result<&Mutex<TextEmbedding>> {
-        self.clip_text
-            .get_or_init(|| {
-                TextEmbedding::try_new(
-                    TextInitOptions::new(EmbeddingModel::ClipVitB32)
-                        .with_cache_dir(self.cache_dir.join("clip-vit-b32-text"))
-                        .with_intra_threads(self.threads)
-                        .with_show_download_progress(true),
-                )
-                .map(Mutex::new)
-                .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| GoodSearchError::ExternalTool(format!("CLIP text model: {e}")))
+    #[allow(dead_code)]
+    pub fn force_unload_all(&self) -> usize {
+        usize::from(self.text.force_unload())
+            + usize::from(self.clip_text.force_unload())
+            + usize::from(self.clip_image.force_unload())
     }
 
-    fn clip_image_model(&self) -> Result<&Mutex<ImageEmbedding>> {
-        self.clip_image
-            .get_or_init(|| {
-                ImageEmbedding::try_new(
-                    ImageInitOptions::new(ImageEmbeddingModel::ClipVitB32)
-                        .with_cache_dir(self.cache_dir.join("clip-vit-b32-image"))
-                        .with_intra_threads(self.threads)
-                        .with_show_download_progress(true),
-                )
-                .map(Mutex::new)
-                .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| GoodSearchError::ExternalTool(format!("CLIP vision model: {e}")))
+    #[allow(dead_code)]
+    pub fn loaded_count(&self) -> usize {
+        usize::from(self.text.is_loaded())
+            + usize::from(self.clip_text.is_loaded())
+            + usize::from(self.clip_image.is_loaded())
+    }
+
+    fn init_text_model(&self) -> Result<TextEmbedding> {
+        TextEmbedding::try_new(
+            TextInitOptions::new(EmbeddingModel::AllMiniLML6V2Q)
+                .with_cache_dir(self.cache_dir.join("text-minilm"))
+                .with_intra_threads(self.threads)
+                .with_show_download_progress(true),
+        )
+        .map_err(|e| DsearchError::ExternalTool(format!("MiniLM embedding model: {e}")))
+    }
+
+    fn init_clip_text_model(&self) -> Result<TextEmbedding> {
+        TextEmbedding::try_new(
+            TextInitOptions::new(EmbeddingModel::ClipVitB32)
+                .with_cache_dir(self.cache_dir.join("clip-vit-b32-text"))
+                .with_intra_threads(self.threads)
+                .with_show_download_progress(true),
+        )
+        .map_err(|e| DsearchError::ExternalTool(format!("CLIP text model: {e}")))
+    }
+
+    fn init_clip_image_model(&self) -> Result<ImageEmbedding> {
+        ImageEmbedding::try_new(
+            ImageInitOptions::new(ImageEmbeddingModel::ClipVitB32)
+                .with_cache_dir(self.cache_dir.join("clip-vit-b32-image"))
+                .with_intra_threads(self.threads)
+                .with_show_download_progress(true),
+        )
+        .map_err(|e| DsearchError::ExternalTool(format!("CLIP vision model: {e}")))
     }
 }
 
 fn normalise_mean(vectors: Vec<Vec<f32>>) -> Result<Vec<f32>> {
     let first = vectors
         .first()
-        .ok_or_else(|| GoodSearchError::ExternalTool("embedding model returned no vectors".into()))?;
+        .ok_or_else(|| DsearchError::ExternalTool("embedding model returned no vectors".into()))?;
     let dimensions = first.len();
     if dimensions == 0 || vectors.iter().any(|v| v.len() != dimensions) {
-        return Err(GoodSearchError::ExternalTool(
+        return Err(DsearchError::ExternalTool(
             "embedding model returned inconsistent vector dimensions".into(),
         ));
     }
@@ -140,54 +156,61 @@ impl EmbeddingProvider for FastEmbedProvider {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(GoodSearchError::InvalidInput(
+            return Err(DsearchError::InvalidInput(
                 "cannot embed an empty document".into(),
             ));
         }
         let inputs = chunks(text);
-        let mut model = self
-            .text_model()?
-            .lock()
-            .map_err(|_| GoodSearchError::ExternalTool("MiniLM model lock poisoned".into()))?;
-        let vectors = model
-            .embed(inputs, None)
-            .map_err(|e| GoodSearchError::ExternalTool(e.to_string()))?;
+        let vectors = self.text.with_mut(
+            || self.init_text_model(),
+            |model| {
+                model
+                    .embed(inputs, None)
+                    .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+            },
+        )?;
         normalise_mean(vectors)
     }
 
     fn embed_clip_text(&self, text: &str) -> Result<Vec<f32>> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(GoodSearchError::InvalidInput(
+            return Err(DsearchError::InvalidInput(
                 "cannot embed an empty CLIP query".into(),
             ));
         }
         let input = text.chars().take(400).collect::<String>();
-        let mut model = self
-            .clip_text_model()?
-            .lock()
-            .map_err(|_| GoodSearchError::ExternalTool("CLIP text model lock poisoned".into()))?;
-        let vectors = model
-            .embed(vec![input], Some(1))
-            .map_err(|e| GoodSearchError::ExternalTool(e.to_string()))?;
+        let vectors = self.clip_text.with_mut(
+            || self.init_clip_text_model(),
+            |model| {
+                model
+                    .embed(vec![input], Some(1))
+                    .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+            },
+        )?;
         normalise_mean(vectors)
     }
 
     fn embed_image(&self, path: &Path) -> Result<Vec<f32>> {
         if !path.is_file() {
-            return Err(GoodSearchError::InvalidInput(format!(
+            return Err(DsearchError::InvalidInput(format!(
                 "image does not exist: {}",
                 path.display()
             )));
         }
-        let mut model = self
-            .clip_image_model()?
-            .lock()
-            .map_err(|_| GoodSearchError::ExternalTool("CLIP vision model lock poisoned".into()))?;
-        let vectors = model
-            .embed(vec![path.to_path_buf()], Some(1))
-            .map_err(|e| GoodSearchError::ExternalTool(e.to_string()))?;
+        let vectors = self.clip_image.with_mut(
+            || self.init_clip_image_model(),
+            |model| {
+                model
+                    .embed(vec![path.to_path_buf()], Some(1))
+                    .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+            },
+        )?;
         normalise_mean(vectors)
+    }
+
+    fn unload_idle_models(&self) -> usize {
+        self.unload_idle_at(Instant::now())
     }
 }
 
@@ -197,10 +220,12 @@ mod tests {
 
     #[test]
     fn provider_is_lazy() {
-        let provider = FastEmbedProvider::new(PathBuf::from("/tmp/gsearch-models"), 2);
-        assert!(provider.text.get().is_none());
-        assert!(provider.clip_text.get().is_none());
-        assert!(provider.clip_image.get().is_none());
+        let provider = FastEmbedProvider::new(PathBuf::from("/tmp/dsearch-models"), 2);
+        assert!(!provider.text.is_loaded());
+        assert!(!provider.clip_text.is_loaded());
+        assert!(!provider.clip_image.is_loaded());
+        assert_eq!(provider.loaded_count(), 0);
+        assert_eq!(provider.unload_idle_models(), 0);
     }
 
     #[test]

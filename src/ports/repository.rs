@@ -61,6 +61,10 @@ pub trait IndexRepository {
     fn remove_paths(&self, paths: &[String]) -> Result<()>;
     fn rebuild_sparse_index_if_needed(&self, force: bool) -> Result<()>;
     fn search(&self, query: &str, limit: usize, mode: &str) -> Result<Vec<SearchHit>>;
+    fn list_recent_files(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
     fn stats(&self, image_sync_running: bool) -> Result<IndexStats>;
     fn all_indexed_paths(&self) -> Result<Vec<(String, bool)>>;
 }

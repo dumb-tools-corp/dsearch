@@ -1,10 +1,12 @@
-//! On-device OCR engines. All inference stays in the Good Search process.
+//! On-device OCR engines and optional SmolVLM-256M captioner. All inference
+//! stays in the dsearch process and models unload from RAM after an idle timeout.
 //!
 //! PP-OCR is loaded lazily from models/ppocr/{det,rec}; Texo is loaded lazily
 //! from models/texo-distill-f16.gguf. No Python, subprocess, or network access
 //! is used at inference time.
+use crate::application::resources::IdleSlot;
 use crate::domain::ocr::layout::OcrBox;
-use crate::error::{GoodSearchError, Result};
+use crate::error::{DsearchError, Result};
 use crate::ports::extractor::{CaptionProvider, OcrProvider};
 #[cfg(feature = "image-captioning")]
 use ffai_argus::SmolVlm;
@@ -13,19 +15,18 @@ use ffai_core::engine::{VlmEngine, VlmOptions, VlmPrompt};
 use pure_onnx_ocr::OcrEngine;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "image-captioning")]
-use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct RustOcrProvider {
     models_dir: PathBuf,
     printed_model_dir: PathBuf,
     formula_model_file: PathBuf,
     inference_threads: usize,
-    printed: OnceLock<std::result::Result<Arc<OcrEngine>, String>>,
-    formula: OnceLock<std::result::Result<Arc<texo_ocr::Ocr>, String>>,
+    printed: IdleSlot<Arc<OcrEngine>>,
+    formula: IdleSlot<Arc<texo_ocr::Ocr>>,
     #[cfg(feature = "image-captioning")]
-    captioner: OnceLock<std::result::Result<Mutex<SmolVlm>, String>>,
+    captioner: IdleSlot<SmolVlm>,
     #[cfg(feature = "image-captioning")]
     captions_enabled: bool,
 }
@@ -38,6 +39,24 @@ impl RustOcrProvider {
         printed_model_dir: PathBuf,
         formula_model_file: PathBuf,
     ) -> Self {
+        Self::with_idle_timeout(
+            models_dir,
+            inference_threads,
+            captions_enabled,
+            printed_model_dir,
+            formula_model_file,
+            Duration::from_secs(300),
+        )
+    }
+
+    pub fn with_idle_timeout(
+        models_dir: PathBuf,
+        inference_threads: usize,
+        captions_enabled: bool,
+        printed_model_dir: PathBuf,
+        formula_model_file: PathBuf,
+        idle_timeout: Duration,
+    ) -> Self {
         #[cfg(not(feature = "image-captioning"))]
         let _ = captions_enabled;
         Self {
@@ -45,64 +64,109 @@ impl RustOcrProvider {
             printed_model_dir,
             formula_model_file,
             inference_threads,
-            printed: OnceLock::new(),
-            formula: OnceLock::new(),
+            printed: IdleSlot::new(idle_timeout),
+            formula: IdleSlot::new(idle_timeout),
             #[cfg(feature = "image-captioning")]
-            captioner: OnceLock::new(),
+            captioner: IdleSlot::new(idle_timeout),
             #[cfg(feature = "image-captioning")]
             captions_enabled,
         }
     }
 
-    fn printed_engine(&self) -> Result<Arc<OcrEngine>> {
-        let result = self.printed.get_or_init(|| {
-            let det = self.printed_model_dir.join("det");
-            let rec = self.printed_model_dir.join("rec");
-            if !det.is_dir() || !rec.is_dir() {
-                return Err(format!(
-                    "PP-OCR models missing. Expected {} and {}",
-                    det.display(),
-                    rec.display()
-                ));
-            }
-            pure_onnx_ocr::OcrEngineBuilder::new()
-                .det_model_dir(det)
-                .rec_model_dir(rec)
-                .inference_threads(self.inference_threads)
-                .rec_batch_size(1)
-                .plan_cache_capacity(1, 2)
-                .build()
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        });
-        result.clone().map_err(GoodSearchError::ExternalTool)
+    pub fn unload_idle_at(&self, now: Instant) -> usize {
+        let mut unloaded = 0;
+        if self.printed.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        if self.formula.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        #[cfg(feature = "image-captioning")]
+        if self.captioner.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        unloaded
     }
 
-    fn formula_engine(&self) -> Result<Arc<texo_ocr::Ocr>> {
-        let result = self.formula.get_or_init(|| {
-            let path = self.models_dir.join(&self.formula_model_file);
-            if !path.is_file() {
-                return Err(format!("Texo formula model missing: {}", path.display()));
-            }
-            texo_ocr::Ocr::from_path(&path)
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        });
-        result.clone().map_err(GoodSearchError::ExternalTool)
+    #[allow(dead_code)]
+    pub fn force_unload_all(&self) -> usize {
+        #[cfg(feature = "image-captioning")]
+        {
+            usize::from(self.printed.force_unload())
+                + usize::from(self.formula.force_unload())
+                + usize::from(self.captioner.force_unload())
+        }
+        #[cfg(not(feature = "image-captioning"))]
+        {
+            usize::from(self.printed.force_unload()) + usize::from(self.formula.force_unload())
+        }
+    }
+
+    fn init_printed_engine(&self) -> Result<Arc<OcrEngine>> {
+        let det = if self.printed_model_dir.is_absolute() {
+            self.printed_model_dir.join("det")
+        } else {
+            self.models_dir.join(&self.printed_model_dir).join("det")
+        };
+        let rec = if self.printed_model_dir.is_absolute() {
+            self.printed_model_dir.join("rec")
+        } else {
+            self.models_dir.join(&self.printed_model_dir).join("rec")
+        };
+        if !det.is_dir() || !rec.is_dir() {
+            return Err(DsearchError::ExternalTool(format!(
+                "PP-OCR models missing. Expected {} and {}",
+                det.display(),
+                rec.display()
+            )));
+        }
+        pure_onnx_ocr::OcrEngineBuilder::new()
+            .det_model_dir(det)
+            .rec_model_dir(rec)
+            .inference_threads(self.inference_threads)
+            .rec_batch_size(1)
+            .plan_cache_capacity(1, 2)
+            .build()
+            .map(Arc::new)
+            .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+    }
+
+    fn init_formula_engine(&self) -> Result<Arc<texo_ocr::Ocr>> {
+        let path = if self.formula_model_file.is_absolute() {
+            self.formula_model_file.clone()
+        } else {
+            self.models_dir.join(&self.formula_model_file)
+        };
+        if !path.is_file() {
+            return Err(DsearchError::ExternalTool(format!(
+                "Texo formula model missing: {}",
+                path.display()
+            )));
+        }
+        texo_ocr::Ocr::from_path(&path)
+            .map(Arc::new)
+            .map_err(|e| DsearchError::ExternalTool(e.to_string()))
     }
 
     /// Recognise a cropped mathematical expression and return LaTeX.
     pub fn recognize_formula(&self, image_path: &Path) -> Result<String> {
-        self.formula_engine()?
+        let engine = self.formula.with_mut(
+            || self.init_formula_engine(),
+            |engine| Ok(Arc::clone(engine)),
+        )?;
+        engine
             .recognize_file(image_path)
-            .map_err(|e| GoodSearchError::ExternalTool(e.to_string()))
+            .map_err(|e| DsearchError::ExternalTool(e.to_string()))
     }
 
     fn run_printed(&self, path: &Path) -> Result<Vec<OcrBox>> {
-        let engine = self.printed_engine()?;
+        let engine = self.printed.with_mut(
+            || self.init_printed_engine(),
+            |engine| Ok(Arc::clone(engine)),
+        )?;
         let results = engine
             .run_from_path(path)
-            .map_err(|e| GoodSearchError::ExternalTool(e.to_string()))?;
+            .map_err(|e| DsearchError::ExternalTool(e.to_string()))?;
         Ok(results
             .into_iter()
             .filter_map(|item| {
@@ -142,7 +206,7 @@ impl OcrProvider for RustOcrProvider {
                     out.insert(path.clone(), text);
                 }
                 Err(error) => {
-                    eprintln!("gsearch: printed OCR failed for {}: {error}", p.display());
+                    eprintln!("dsearch: printed OCR failed for {}: {error}", p.display());
                 }
             }
         }
@@ -156,10 +220,15 @@ impl OcrProvider for RustOcrProvider {
     fn ocr_math_latex(&self, image_path: &Path) -> Result<String> {
         self.recognize_formula(image_path)
     }
+
+    fn unload_idle_models(&self) -> usize {
+        self.unload_idle_at(Instant::now())
+    }
 }
 
-// SmolVLM is opt-in because even the 256M checkpoint has a much larger
-// working set than OCR. It is loaded once per image-sync process, never at startup.
+// SmolVLM-256M-Instruct is opt-in because even the 256M checkpoint has a much
+// larger working set than OCR. It loads lazily and unloads after the configured
+// idle timeout.
 impl CaptionProvider for RustOcrProvider {
     fn batch_captions(&self, paths: &[String]) -> HashMap<String, String> {
         #[cfg(feature = "image-captioning")]
@@ -171,7 +240,7 @@ impl CaptionProvider for RustOcrProvider {
             if !self.captions_enabled || paths.is_empty() {
                 return out;
             }
-            let engine = self.captioner.get_or_init(|| {
+            let init = || -> std::result::Result<SmolVlm, String> {
                 let manifest_dir = self.models_dir.join("argus");
                 std::fs::create_dir_all(&manifest_dir).map_err(|e| e.to_string())?;
                 let manifest_path = manifest_dir.join("smolvlm-256m-instruct.toml");
@@ -182,45 +251,51 @@ impl CaptionProvider for RustOcrProvider {
                     )
                     .map_err(|e| e.to_string())?;
                 }
-                Ok(Mutex::new(SmolVlm::with_manifest_dir(manifest_dir)))
-            });
-            let Ok(engine) = engine else {
-                eprintln!(
-                    "gsearch: SmolVLM initialisation failed: {}",
-                    engine.as_ref().err().unwrap()
-                );
-                return out;
+                Ok(SmolVlm::with_manifest_dir(manifest_dir))
             };
-            let Ok(mut engine) = engine.lock() else {
-                eprintln!("gsearch: SmolVLM model lock poisoned");
-                return out;
-            };
-            for path in paths {
-                let image = match ffai_media::load_image(Path::new(path)) {
-                    Ok(image) => image,
-                    Err(error) => {
-                        eprintln!("gsearch: image decode failed for {path}: {error}");
-                        continue;
+            let run = self.captioner.with_mut(init, |engine| {
+                for path in paths {
+                    let image = match ffai_media::load_image(Path::new(path)) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            eprintln!("dsearch: image decode failed for {path}: {error}");
+                            continue;
+                        }
+                    };
+                    let instruction = "Describe this image in one concise factual sentence. Mention visible objects, document structure, diagrams, and readable text when relevant.";
+                    let prompt = VlmPrompt::single(&image, Some(instruction));
+                    let options = VlmOptions {
+                        max_new_tokens: Some(48),
+                        ..VlmOptions::default()
+                    };
+                    match engine.describe(&prompt, &options) {
+                        Ok(caption) if !caption.trim().is_empty() => {
+                            out.insert(path.clone(), caption.trim().to_string());
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("dsearch: image caption failed for {path}: {error}"),
                     }
-                };
-                let instruction = "Describe this image in one concise factual sentence. Mention visible objects, document structure, diagrams, and readable text when relevant.";
-                let prompt = VlmPrompt::single(&image, Some(instruction));
-                let options = VlmOptions {
-                    max_new_tokens: Some(48),
-                    ..VlmOptions::default()
-                };
-                match engine.describe(&prompt, &options) {
-                    Ok(caption) if !caption.trim().is_empty() => {
-                        out.insert(path.clone(), caption.trim().to_string());
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("gsearch: image caption failed for {path}: {error}"),
                 }
+                Ok(())
+            });
+            if let Err(error) = run {
+                eprintln!("dsearch: SmolVLM initialisation failed: {error}");
             }
         }
         #[cfg(not(feature = "image-captioning"))]
         let _ = paths;
         out
+    }
+
+    fn unload_idle_captioner(&self) -> usize {
+        #[cfg(feature = "image-captioning")]
+        {
+            usize::from(self.captioner.unload_if_idle(Instant::now()))
+        }
+        #[cfg(not(feature = "image-captioning"))]
+        {
+            0
+        }
     }
 }
 
@@ -231,13 +306,14 @@ mod tests {
     #[test]
     fn model_paths_are_not_loaded_during_construction() {
         let provider = RustOcrProvider::new(
-            PathBuf::from("/nonexistent/gsearch-models"),
+            PathBuf::from("/nonexistent/dsearch-models"),
             2,
             false,
             PathBuf::from("ppocr"),
             PathBuf::from("texo-distill-f16.gguf"),
         );
-        assert!(provider.printed.get().is_none());
-        assert!(provider.formula.get().is_none());
+        assert!(!provider.printed.is_loaded());
+        assert!(!provider.formula.is_loaded());
+        assert_eq!(provider.unload_idle_models(), 0);
     }
 }

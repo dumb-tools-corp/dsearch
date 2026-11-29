@@ -1,12 +1,12 @@
 [package]
-name = "good-search"
+name = "dsearch"
 version = "0.2.0"
 edition = "2021"
 description = "Local-first Rust knowledge engine with indexing, hybrid search, OCR and a local API"
 license = "AGPL-3.0-only"
 
 [[bin]]
-name = "gsearch"
+name = "dsearch"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,6 +14,7 @@ chrono = { version = "0.4", features = ["clock"] }
 blake3 = "1.5"
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 ctrlc = "3.4"
 glob = "0.3"
 libc = "0.2"
@@ -27,7 +28,7 @@ url = "2"
 toml = "0.8"
 walkdir = "2.5"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
-# CPU-only Rust OCR. Models are stored separately under GSEARCH_MODELS_DIR.
+# CPU-only Rust OCR. Models are stored separately under DSEARCH_MODELS_DIR.
 pure-onnx-ocr = { version = "0.3.2", default-features = false }
 texo-ocr = { git = "https://github.com/studio-ransom/best-ocr-rust", default-features = false }
 # Optional-at-runtime local embeddings; models load only when semantic indexing/search is requested.

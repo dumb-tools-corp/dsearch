@@ -1,5 +1,128 @@
 use crate::domain::search::tokenizer::extract_raw_tokens;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScoreBreakdown {
+    /// Sparse TF-IDF cosine similarity (0..=1).
+    pub tfidf_cosine: f64,
+    /// Weighted TF-IDF points before coverage scaling.
+    pub tfidf_points: f64,
+    /// Raw positive FTS5 BM25 score.
+    pub bm25_raw: f64,
+    /// Weighted BM25 points before coverage scaling.
+    pub bm25_points: f64,
+    /// Bonus awarded when all query tokens match via FTS5 AND.
+    pub and_bonus: f64,
+    /// Fraction of unique query tokens matched (0..=1).
+    pub coverage: f64,
+    /// Quadratic coverage multiplier (`coverage^2`).
+    pub coverage_multiplier: f64,
+    /// Direct filename/path match bonus.
+    pub filename_bonus: f64,
+    /// Exact contiguous phrase match bonus.
+    pub phrase_bonus: f64,
+    /// Dense vector cosine similarity (MiniLM / CLIP), when semantic retrieval ran.
+    pub dense_vector_sim: f64,
+    /// Reciprocal Rank Fusion score when multiple channels were fused.
+    pub rrf_score: f64,
+    /// Final combined ranking score.
+    pub final_score: f64,
+    /// Retrieval channels that contributed to this hit (e.g. `tfidf`, `bm25`, `filename`, `vector:text`, `vector:clip`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+}
+
+pub fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Compute the lexical score breakdown combining sparse TF-IDF cosine, FTS5 BM25,
+/// token coverage, and filename/path match bonus.
+pub fn compute_lexical_breakdown(
+    cos_sim: f64,
+    bm25_raw: f64,
+    fts_matched: bool,
+    fts_is_and: bool,
+    total_slots: f64,
+    coverage: f64,
+    filename_bonus: f64,
+) -> ScoreBreakdown {
+    let cov_mult = coverage * coverage;
+    let tfidf_points = cos_sim.max(0.0) * 1200.0;
+    let bm25_points = if fts_matched {
+        (bm25_raw * 30.0).min(300.0)
+    } else {
+        0.0
+    };
+    let and_bonus = if fts_matched && fts_is_and && total_slots > 1.0 {
+        250.0
+    } else {
+        0.0
+    };
+    let total = (tfidf_points + bm25_points + and_bonus) * cov_mult + filename_bonus;
+
+    let mut channels = Vec::new();
+    if cos_sim >= 0.04 {
+        channels.push("tfidf".into());
+    }
+    if fts_matched {
+        channels.push("bm25".into());
+    }
+    if filename_bonus > 0.0 {
+        channels.push("filename".into());
+    }
+
+    ScoreBreakdown {
+        tfidf_cosine: round3(cos_sim),
+        tfidf_points: round2(tfidf_points),
+        bm25_raw: round2(bm25_raw),
+        bm25_points: round2(bm25_points),
+        and_bonus: round2(and_bonus),
+        coverage: round2(coverage),
+        coverage_multiplier: round3(cov_mult),
+        filename_bonus: round2(filename_bonus),
+        phrase_bonus: 0.0,
+        dense_vector_sim: 0.0,
+        rrf_score: 0.0,
+        final_score: round2(total),
+        channels,
+    }
+}
+
+pub fn apply_phrase_bonus(breakdown: &mut ScoreBreakdown, bonus: f64) {
+    breakdown.phrase_bonus = round2(breakdown.phrase_bonus + bonus);
+    breakdown.final_score = round2(breakdown.final_score + bonus);
+}
+
+pub fn format_score_explanation(b: &ScoreBreakdown) -> String {
+    let mut parts = vec![
+        format!("score={:.2}", b.final_score),
+        format!("tfidf={:.3}({:.1}pt)", b.tfidf_cosine, b.tfidf_points),
+        format!("bm25={:.2}({:.1}pt)", b.bm25_raw, b.bm25_points),
+        format!("cov={:.2}", b.coverage),
+    ];
+    if b.filename_bonus > 0.0 {
+        parts.push(format!("fname={:.1}", b.filename_bonus));
+    }
+    if b.phrase_bonus > 0.0 {
+        parts.push(format!("phrase=+{:.1}", b.phrase_bonus));
+    }
+    if b.dense_vector_sim > 0.0 {
+        parts.push(format!("vec={:.3}", b.dense_vector_sim));
+    }
+    if b.rrf_score > 0.0 {
+        parts.push(format!("rrf={:.4}", b.rrf_score));
+    }
+    if !b.channels.is_empty() {
+        parts.push(format!("channels={}", b.channels.join("+")));
+    }
+    parts.join(" ")
+}
 
 /// Similarity ratio matching Python's `difflib.SequenceMatcher(None, a, b).ratio()`.
 pub fn similarity_ratio(a: &str, b: &str) -> f64 {
@@ -158,7 +281,7 @@ pub fn best_pdf_page(
     best.map(|(_, i)| i)
 }
 
-/// Score filename/path relevance so `gsearch query` serves both direct file search and content search.
+/// Score filename/path relevance so `dsearch query` serves both direct file search and content search.
 pub fn score_filename_match(path: &str, name: &str, q_lower: &str, q_tokens: &[String]) -> f64 {
     let name_lower = name.to_ascii_lowercase();
     let path_lower = path.to_ascii_lowercase();
@@ -179,4 +302,31 @@ pub fn score_filename_match(path: &str, name: &str, q_lower: &str, q_tokens: &[S
         return 260.0;
     }
     0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_breakdown_tracks_tfidf_bm25_and_phrase_bonus() {
+        let mut b = compute_lexical_breakdown(0.5, 4.0, true, true, 2.0, 1.0, 420.0);
+        assert_eq!(b.tfidf_cosine, 0.5);
+        assert_eq!(b.tfidf_points, 600.0);
+        assert_eq!(b.bm25_raw, 4.0);
+        assert_eq!(b.bm25_points, 120.0);
+        assert_eq!(b.and_bonus, 250.0);
+        assert_eq!(b.filename_bonus, 420.0);
+        assert_eq!(b.final_score, 1390.0);
+        assert_eq!(b.channels, vec!["tfidf", "bm25", "filename"]);
+
+        apply_phrase_bonus(&mut b, 750.0);
+        assert_eq!(b.phrase_bonus, 750.0);
+        assert_eq!(b.final_score, 2140.0);
+
+        let explained = format_score_explanation(&b);
+        assert!(explained.contains("tfidf=0.500"));
+        assert!(explained.contains("bm25=4.00"));
+        assert!(explained.contains("phrase=+750.0"));
+    }
 }
