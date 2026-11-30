@@ -1,6 +1,6 @@
 use crate::domain::document::{CachedImage, FileEntry, IndexStats, SearchHit};
 use crate::error::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub trait IndexRepository {
     fn upsert_content_hash(&self, path: &str, hash: &str, size: u64, mtime: i64) -> Result<()>;
@@ -14,6 +14,13 @@ pub trait IndexRepository {
         hash: &str,
     ) -> Result<()>;
     fn has_embedding(&self, path: &str, model_id: &str, modality: &str) -> Result<bool>;
+    fn load_embedded_paths(&self, model_id: &str, modality: &str) -> Result<HashSet<String>> {
+        let _ = (model_id, modality);
+        Ok(HashSet::new())
+    }
+    fn load_doc_has_body(&self) -> Result<HashMap<String, bool>> {
+        Ok(HashMap::new())
+    }
     fn load_embedding_batch(
         &self,
         after_path: &str,

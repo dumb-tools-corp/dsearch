@@ -19,7 +19,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct SyncService<'a> {
     cfg: &'a AppConfig,
@@ -74,6 +74,21 @@ impl<'a> SyncService<'a> {
     }
 
     pub fn sync(&self, spawn_images: bool) -> Result<SyncSummary> {
+        self.sync_with_options(spawn_images, true)
+    }
+
+    /// Fast incremental sync for filesystem watcher events. Trusts matching
+    /// `(mtime, size)` metadata when a persisted content hash already exists,
+    /// leaving full content-digest verification to periodic reconcile runs.
+    pub fn sync_fast(&self, spawn_images: bool) -> Result<SyncSummary> {
+        self.sync_with_options(spawn_images, false)
+    }
+
+    fn sync_with_options(
+        &self,
+        spawn_images: bool,
+        verify_unchanged_hashes: bool,
+    ) -> Result<SyncSummary> {
         let sync_started = Instant::now();
         fs::create_dir_all(&self.cfg.state_dir)?;
         let entries = self.scanner.scan(
@@ -84,6 +99,17 @@ impl<'a> SyncService<'a> {
         let mut existing = self.repo.load_file_records()?;
         let mut content_hashes = self.repo.load_content_hashes()?;
         let mut img_cached = self.repo.load_image_cache()?;
+        let doc_has_body = self.repo.load_doc_has_body()?;
+        let text_embedded = if self.cfg.embeddings_enabled {
+            self.repo.load_embedded_paths(TEXT_MODEL_ID, "text")?
+        } else {
+            HashSet::new()
+        };
+        let clip_embedded = if self.cfg.embeddings_enabled {
+            self.repo.load_embedded_paths(CLIP_MODEL_ID, "clip")?
+        } else {
+            HashSet::new()
+        };
         let current_paths: HashSet<String> = entries
             .iter()
             .map(|e| e.path.to_string_lossy().to_string())
@@ -133,30 +159,39 @@ impl<'a> SyncService<'a> {
         for entry in &entries {
             let p_str = entry.path.to_string_lossy().to_string();
             let prev = existing.get(&p_str).copied();
-            // Metadata is a cheap first signal, but the persisted digest is the
-            // source of truth when timestamps are preserved by copies/sync tools.
-            let current_hash = if entry.is_dir {
-                None
-            } else {
+            let metadata_changed = prev != Some((entry.mtime, entry.size));
+            let is_img =
+                !entry.is_dir && self.extractor.is_indexable_image(&entry.path, entry.size);
+            let is_pdf = !entry.is_dir
+                && entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+            let is_indexable_content =
+                is_img || is_pdf || self.extractor.is_extractable_text(&entry.path, entry.size);
+            // Metadata is a cheap first signal. Re-hash unchanged files only
+            // during full verification and only when their content is actually
+            // indexable, avoiding gigabytes of disk I/O on every watcher event.
+            let needs_hash = !entry.is_dir
+                && (metadata_changed
+                    || !content_hashes.contains_key(&p_str)
+                    || (verify_unchanged_hashes && is_indexable_content));
+            let current_hash = if needs_hash {
                 hash_file_blake3(&entry.path).ok()
+            } else {
+                content_hashes.get(&p_str).cloned()
             };
             let hash_changed = if let Some(hash) = current_hash.as_deref() {
                 content_hashes.get(&p_str).map(String::as_str) != Some(hash)
             } else {
                 false
             };
-            let is_img =
-                !entry.is_dir && self.extractor.is_indexable_image(&entry.path, entry.size);
-            let is_pdf = entry
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("pdf"))
-                .unwrap_or(false);
-            let file_changed = prev != Some((entry.mtime, entry.size)) || hash_changed;
+            let file_changed = metadata_changed || hash_changed;
             let embedding_missing = if self.cfg.embeddings_enabled && !entry.is_dir {
                 if is_img {
-                    let clip_missing = !self.repo.has_embedding(&p_str, CLIP_MODEL_ID, "clip")?;
+                    let clip_missing = !clip_embedded.contains(&p_str);
                     let text_available = img_cached
                         .get(&p_str)
                         .map(|cached| {
@@ -165,15 +200,18 @@ impl<'a> SyncService<'a> {
                                 .is_empty()
                         })
                         .unwrap_or(false);
-                    let text_missing = text_available
-                        && !self.repo.has_embedding(&p_str, TEXT_MODEL_ID, "text")?;
+                    let text_missing = text_available && !text_embedded.contains(&p_str);
                     clip_missing || text_missing
                 } else if is_pdf {
                     // Existing PDF text is backfilled by dsearch index embed.
                     // Do not mistake a missing vector for a reason to rerun Poppler/OCR.
                     false
                 } else {
-                    !self.repo.has_embedding(&p_str, TEXT_MODEL_ID, "text")?
+                    // Binary or empty files produce no body text and can never
+                    // receive a text embedding; only require one when the
+                    // indexed document actually has text.
+                    doc_has_body.get(&p_str).copied().unwrap_or(false)
+                        && !text_embedded.contains(&p_str)
                 }
             } else {
                 false
@@ -181,14 +219,14 @@ impl<'a> SyncService<'a> {
             let content_changed = file_changed || embedding_missing;
 
             if !entry.is_dir && content_changed {
-                if file_changed && is_pdf {
+                if file_changed && is_pdf && entry.size > 0 {
                     self.repo.enqueue_model_job(&p_str, "pdf_pages")?;
                 } else if file_changed && is_img {
                     self.repo.enqueue_model_job(&p_str, "image_ocr")?;
                 }
-                // For PDFs, only commit the new digest after a successful page pass.
-                // Otherwise a transient Poppler failure would suppress the retry.
-                if !is_pdf {
+                // For non-empty PDFs, only commit the new digest after a
+                // successful page pass or after permanent retry exhaustion.
+                if !is_pdf || entry.size == 0 {
                     if let Some(hash) = current_hash.as_deref() {
                         self.repo
                             .upsert_content_hash(&p_str, hash, entry.size, entry.mtime)?;
@@ -205,6 +243,13 @@ impl<'a> SyncService<'a> {
                 if let Some(ic) = img_cached.get(&p_str) {
                     if ic.mtime == entry.mtime && ic.size == entry.size {
                         if !content_changed {
+                            continue;
+                        }
+                        if !file_changed && spawn_images {
+                            // Background image worker handles missing vectors;
+                            // avoid rewriting the document and rebuilding the
+                            // full sparse index on every sync.
+                            pending_images += 1;
                             continue;
                         }
                         let body = compose_image_body(&ic.caption_text, &ic.ocr_text);
@@ -268,14 +313,7 @@ impl<'a> SyncService<'a> {
                 }
                 let body = if entry.is_dir {
                     String::new()
-                } else if self.cfg.settings.indexing.pdf.enabled
-                    && entry
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("pdf"))
-                        .unwrap_or(false)
-                {
+                } else if self.cfg.settings.indexing.pdf.enabled && is_pdf && entry.size > 0 {
                     if !self.repo.claim_model_job(&p_str, "pdf_pages")? {
                         continue;
                     }
@@ -285,12 +323,17 @@ impl<'a> SyncService<'a> {
                         &self.cfg.state_dir,
                         self.cfg.pdf_page_limit,
                     );
-                    let hash = hash_file_blake3(&entry.path).unwrap_or_default();
+                    let hash = current_hash
+                        .clone()
+                        .or_else(|| hash_file_blake3(&entry.path).ok())
+                        .unwrap_or_default();
                     let mut indexed = Vec::with_capacity(pages.len());
                     let mut extraction_failed = false;
                     for (page_no, mut page_text, preview_path) in pages {
+                        let page_allow_ml = allow_heavy_ml && !self.heavy_ml_guard().paused;
                         let preview_path = if page_text.trim().is_empty()
                             && self.cfg.settings.indexing.pdf.ocr_scanned_pages
+                            && page_allow_ml
                         {
                             crate::adapters::fs::text_extract::render_pdf_page(
                                 &entry.path,
@@ -304,7 +347,7 @@ impl<'a> SyncService<'a> {
                         if page_text.trim().is_empty()
                             && self.cfg.settings.indexing.pdf.ocr_scanned_pages
                             && !preview_path.is_empty()
-                            && allow_heavy_ml
+                            && page_allow_ml
                         {
                             let _permit = self.throttle.acquire();
                             match self.ocr.ocr_boxes(Path::new(&preview_path)) {
@@ -322,6 +365,7 @@ impl<'a> SyncService<'a> {
                                     extraction_failed = true;
                                 }
                             }
+                            std::thread::sleep(Duration::from_millis(100));
                         } else if page_text.trim().is_empty()
                             && self.cfg.settings.indexing.pdf.ocr_scanned_pages
                         {
@@ -330,7 +374,8 @@ impl<'a> SyncService<'a> {
                         indexed.push((page_no, page_text, preview_path));
                     }
                     // Preserve the last known-good page and document index if Poppler
-                    // or OCR fails. The next sync retries instead of recording a false success.
+                    // or OCR fails. The next sync retries up to the attempt cap, after
+                    // which we commit filename + digest so corrupt PDFs do not spin forever.
                     if extraction_failed || indexed.is_empty() {
                         self.repo.fail_model_job(&p_str, "pdf_pages")?;
                         self.repo.record_worker_metric(
@@ -339,6 +384,19 @@ impl<'a> SyncService<'a> {
                             current_rss_bytes(),
                             indexed.len(),
                         )?;
+                        if !self.repo.model_job_pending(&p_str, "pdf_pages")? {
+                            let terms = extract_doc_terms(title, "", "");
+                            self.repo.upsert_document(entry, title, "", false, &terms)?;
+                            if !hash.is_empty() {
+                                self.repo.upsert_content_hash(
+                                    &p_str,
+                                    &hash,
+                                    entry.size,
+                                    entry.mtime,
+                                )?;
+                                content_hashes.insert(p_str.clone(), hash);
+                            }
+                        }
                         continue;
                     }
                     self.repo.replace_pdf_pages(&p_str, &indexed, &hash)?;
@@ -450,6 +508,16 @@ impl<'a> SyncService<'a> {
                 self.cfg.settings.search.scan_max_results,
             );
             let img_cached = self.repo.load_image_cache()?;
+            let text_embedded = if self.cfg.embeddings_enabled {
+                self.repo.load_embedded_paths(TEXT_MODEL_ID, "text")?
+            } else {
+                HashSet::new()
+            };
+            let clip_embedded = if self.cfg.embeddings_enabled {
+                self.repo.load_embedded_paths(CLIP_MODEL_ID, "clip")?
+            } else {
+                HashSet::new()
+            };
             let mut queue: Vec<(FileEntry, bool, bool)> = Vec::new();
 
             for entry in entries {
@@ -458,7 +526,7 @@ impl<'a> SyncService<'a> {
                 }
                 let p_str = entry.path.to_string_lossy().to_string();
                 let needs_clip_embedding = if self.cfg.embeddings_enabled {
-                    let clip_missing = !self.repo.has_embedding(&p_str, CLIP_MODEL_ID, "clip")?;
+                    let clip_missing = !clip_embedded.contains(&p_str);
                     let text_available = img_cached
                         .get(&p_str)
                         .map(|cached| {
@@ -467,8 +535,7 @@ impl<'a> SyncService<'a> {
                                 .is_empty()
                         })
                         .unwrap_or(false);
-                    let text_missing = text_available
-                        && !self.repo.has_embedding(&p_str, TEXT_MODEL_ID, "text")?;
+                    let text_missing = text_available && !text_embedded.contains(&p_str);
                     clip_missing || text_missing
                 } else {
                     false
@@ -627,6 +694,8 @@ impl<'a> SyncService<'a> {
                     batch.len(),
                 )?;
                 bump_revision(&self.cfg.rev_file);
+                // Yield briefly between ML batches to keep laptop thermals and fans calm.
+                std::thread::sleep(Duration::from_millis(200));
             }
 
             Ok(processed)
@@ -977,6 +1046,28 @@ mod integration_tests {
         assert_eq!(
             unchanged.updated, 0,
             "unchanged files should not be re-embedded"
+        );
+
+        // Binary/empty-body files and 0-byte PDFs must not trigger infinite
+        // re-indexing or PDF retry loops when embeddings are enabled.
+        std::fs::write(root.join("notes.scrvn"), b"").unwrap();
+        std::fs::write(root.join("empty.pdf"), b"").unwrap();
+        let entries_with_empty = vec![
+            entry(root.join("lecture.txt")),
+            entry(root.join("diagram.png")),
+            entry(root.join("notes.scrvn")),
+            entry(root.join("empty.pdf")),
+        ];
+        let scanner2 = FixtureScanner(entries_with_empty);
+        let service2 = SyncService::new(
+            &cfg, &repo, &scanner2, &extractor, &models, &models, &models,
+        );
+        let added = service2.sync(false).unwrap();
+        assert!(added.updated >= 2);
+        let steady = service2.sync(false).unwrap();
+        assert_eq!(
+            steady.updated, 0,
+            "empty-body files and 0-byte PDFs must stay quiescent on subsequent syncs"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

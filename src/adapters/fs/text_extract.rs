@@ -91,6 +91,17 @@ impl TextExtractor for CompositeTextExtractor {
         }
         true
     }
+
+    fn is_extractable_text(&self, path: &Path, size: u64) -> bool {
+        if size == 0 || size > MAX_EXTRACT_BYTES {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let low = ext.to_ascii_lowercase();
+        low == "pdf" || XML_ZIP_EXTS.contains(&low.as_str()) || TEXT_EXTS.contains(&low.as_str())
+    }
 }
 
 fn extract_pdf_text(path: &Path) -> String {

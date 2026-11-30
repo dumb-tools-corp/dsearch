@@ -11,6 +11,10 @@ pub trait FileScanner {
 pub trait TextExtractor {
     fn extract_text(&self, path: &Path, size: u64) -> String;
     fn is_indexable_image(&self, path: &Path, size: u64) -> bool;
+    /// True when `extract_text` may produce non-empty content for this path/size.
+    fn is_extractable_text(&self, _path: &Path, size: u64) -> bool {
+        size > 0
+    }
 }
 
 pub trait OcrProvider {

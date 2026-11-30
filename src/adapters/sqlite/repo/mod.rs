@@ -6,7 +6,7 @@ use crate::domain::document::{CachedImage, FileEntry, IndexStats, SearchHit};
 use crate::error::Result;
 use crate::ports::repository::IndexRepository;
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,14 @@ impl IndexRepository for SqliteIndexRepository {
 
     fn has_embedding(&self, path: &str, model_id: &str, modality: &str) -> Result<bool> {
         self.has_embedding_impl(path, model_id, modality)
+    }
+
+    fn load_embedded_paths(&self, model_id: &str, modality: &str) -> Result<HashSet<String>> {
+        self.load_embedded_paths_impl(model_id, modality)
+    }
+
+    fn load_doc_has_body(&self) -> Result<HashMap<String, bool>> {
+        self.load_doc_has_body_impl()
     }
 
     fn semantic_search(

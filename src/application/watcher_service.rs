@@ -72,8 +72,9 @@ impl<'a> WatcherService<'a> {
         };
         write_state(models_unloaded_total);
 
-        // Initial startup sync ensures DB & inode_map match disk.
-        self.sync_service.sync(self.spawn_images)?;
+        // Initial startup sync ensures DB & inode_map match disk without
+        // hashing every unchanged file on disk.
+        self.sync_service.sync_fast(self.spawn_images)?;
         trim_process_heap();
         let mut last_reconcile_at = Instant::now();
         let mut last_maintenance_at = Instant::now();
@@ -175,9 +176,10 @@ impl<'a> WatcherService<'a> {
                 }
 
                 if has_dirty || mutated {
-                    // `sync` updates filename TF-IDF weights for renamed files, indexes created/modified
-                    // files, rebuilds sparse IDF/postings if needed, and updates `file-index.txt` + `index.rev`.
-                    self.sync_service.sync(self.spawn_images)?;
+                    // `sync_fast` updates filename TF-IDF weights for renamed files, indexes created/modified
+                    // files, rebuilds sparse IDF/postings if needed, and updates `file-index.txt` + `index.rev`
+                    // without re-hashing unchanged files on every filesystem event.
+                    self.sync_service.sync_fast(self.spawn_images)?;
                     trim_process_heap();
                 } else {
                     rewrite_compat_from_db(&self.cfg.cache_txt, &self.cfg.rev_file, self.repo)?;

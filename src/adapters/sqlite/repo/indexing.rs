@@ -3,7 +3,7 @@ use crate::domain::document::{CachedImage, FileEntry, IndexStats};
 use crate::domain::search::tfidf::{compute_idf, normalize_doc_weights};
 use crate::error::{DsearchError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 const INDEXED_TABLES: &[&str] = &[
@@ -238,6 +238,38 @@ impl SqliteIndexRepository {
         Ok(exists)
     }
 
+    pub(super) fn load_embedded_paths_impl(
+        &self,
+        model_id: &str,
+        modality: &str,
+    ) -> Result<HashSet<String>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT path FROM embedding_vectors WHERE model_id=?1 AND modality=?2")?;
+        let rows = stmt.query_map(params![model_id, modality], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn load_doc_has_body_impl(&self) -> Result<HashMap<String, bool>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT path, has_body FROM doc_meta")?;
+        let rows = stmt.query_map([], |row| {
+            let p: String = row.get(0)?;
+            let hb: i64 = row.get(1)?;
+            Ok((p, hb != 0))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (p, hb) = row?;
+            out.insert(p, hb);
+        }
+        Ok(out)
+    }
+
     pub(super) fn enqueue_model_job_impl(&self, path: &str, task: &str) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(
@@ -317,6 +349,13 @@ impl SqliteIndexRepository {
              VALUES(?1, ?2, ?3, ?4)",
             params![task, duration_ms as i64, rss_bytes as i64, items as i64],
         )?;
+        let last_id = conn.last_insert_rowid();
+        if last_id > 1000 && last_id % 100 == 0 {
+            let _ = conn.execute(
+                "DELETE FROM worker_metrics WHERE metric_id <= ?1",
+                params![last_id - 1000],
+            );
+        }
         Ok(())
     }
 
