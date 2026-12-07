@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const DOC_EXTS: &[&str] = &[
-    "pdf", "md", "markdown", "txt", "docx", "odt", "rtf", "org", "rst", "tex", "epub", "csv",
+    "pdf", "md", "markdown", "txt", "docx", "pptx", "xlsx", "odt", "ods", "odp", "odg", "odf",
+    "rtf", "org", "rst", "tex", "epub", "csv", "scrvn", "xopp", "rnote", "svgz",
 ];
+const NOTE_EXTS: &[&str] = &["scrvn", "xopp", "rnote", "svgz"];
+const OFFICE_EXTS: &[&str] = &["docx", "pptx", "xlsx", "odt", "ods", "odp", "odg", "odf"];
+const SLIDE_EXTS: &[&str] = &["pptx", "odp"];
 const CODE_EXTS: &[&str] = &[
     "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "c", "h", "cc", "cpp", "hpp", "go", "java",
     "kt", "rb", "php", "sh", "bash", "zsh", "fish", "toml", "yaml", "yml", "json", "html", "css",
@@ -201,6 +205,10 @@ impl ParsedQuery {
                     source == "image" || IMAGE_EXTS.contains(&ext.as_str())
                 }
                 "doc" | "docs" | "document" => source == "doc" || DOC_EXTS.contains(&ext.as_str()),
+                "note" | "notes" | "handwriting" => NOTE_EXTS.contains(&ext.as_str()),
+                "ebook" | "book" | "books" => ext == "epub",
+                "office" => OFFICE_EXTS.contains(&ext.as_str()),
+                "slides" | "slide" | "presentation" => SLIDE_EXTS.contains(&ext.as_str()),
                 "code" => CODE_EXTS.contains(&ext.as_str()),
                 "dir" | "folder" => source == "dir",
                 "file" => true,
@@ -349,5 +357,20 @@ mod tests {
         assert!(web_q.matches_knowledge("web_page", Some("https://doc.rust-lang.org"), jan_2026));
         assert!(!web_q.matches_knowledge("conversation", None, jan_2026));
         assert!(!web_q.wants_files());
+
+        let notes_q = ParsedQuery::parse("type:notes entropy");
+        assert!(notes_q.matches_file("/home/u/Entropy.rnote", "doc", None));
+        assert!(notes_q.matches_file("/home/u/Integrals.scrvn", "doc", None));
+        assert!(notes_q.matches_file("/home/u/Lab5.xopp", "doc", None));
+        assert!(!notes_q.matches_file("/home/u/book.epub", "doc", None));
+
+        let ebook_q = ParsedQuery::parse("type:ebook mistborn");
+        assert!(ebook_q.matches_file("/home/u/Mistborn.epub", "doc", None));
+        assert!(!ebook_q.matches_file("/home/u/Entropy.rnote", "doc", None));
+
+        let office_q = ParsedQuery::parse("type:office lecture");
+        assert!(office_q.matches_file("/home/u/slides.pptx", "doc", None));
+        assert!(office_q.matches_file("/home/u/notes.odt", "doc", None));
+        assert!(!office_q.matches_file("/home/u/photo.png", "image", None));
     }
 }

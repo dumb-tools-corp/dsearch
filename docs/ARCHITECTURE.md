@@ -1,73 +1,51 @@
 # dsearch architecture
 
-dsearch is a local-first knowledge engine implemented as a Rust application. It works independently of any desktop shell or browser. The CLI, local HTTP API, bundled web frontend, browser extension and optional desktop integrations are different entry points into the same local data and retrieval system.
+`dsearch` (v0.2.1) is a local-first indexing and hybrid retrieval engine implemented in Rust. It works independently of any desktop shell or browser. The CLI, background `inotify` daemon, and headless loopback HTTP API share one SQLite index, configuration file, and local ML pipeline.
 
 ## System overview
 
 ~~~text
                  Filesystem roots
                         |
-             Scanner / file watchers
+             Scanner / inotify daemon
                         |
-        Extraction: text, PDF pages, OCR
+   Extraction: text, EPUB/Office ZIP, PDF, scrvn2write notes, OCR
                         |
-                 SQLite index
+                  SQLite index
+           (FTS5 + sparse TF-IDF + vectors)
                         |
-       +----------------+----------------+
-       |                |                |
-   CLI search       Local HTTP API   Background jobs
-       |                |                |
-       |          Web frontend     Browser extension
-       |                |                |
-       +---------- Retrieval / RAG -------+
-                        |
-              Local Ollama endpoint
+        +---------------+---------------+
+        |                               |
+    CLI search                  Headless HTTP API
+  (query / search)         (launchers & external clients)
 ~~~
-
-The diagram is conceptual. The CLI, server and background workers run in dsearch or child processes depending on the command. The browser extension is a separate client that communicates with the local API.
 
 ## Main components
 
-- **CLI:** configures roots, syncs the index, runs search and OCR, generates answers and reports diagnostics.
-- **Indexing pipeline:** scans configured filesystem roots, extracts supported text and PDF content, records content hashes and updates SQLite.
-- **Multimodal pipeline:** runs printed-text OCR, formula recognition, optional image captioning and optional semantic embedding generation.
-- **SQLite storage:** stores indexed documents, page-level content, vectors, web pages and visits, conversations, messages, source references and background job state.
-- **Retrieval:** combines filename/path matching, SQLite FTS5/BM25, sparse TF-IDF/math tokens and optional MiniLM/CLIP vector retrieval.
-- **Answer generation:** retrieves local passages and sends bounded context to the configured Ollama model. Generation is explicit and is not triggered by ordinary search.
-- **HTTP API and frontend:** expose local search, history, conversations, capture rules, model selection and chat workflows through a loopback service and bundled web UI.
-- **Browser extension:** extracts readable articles and supported rendered AI conversations, then sends captures to the local service.
-- **Integrations:** desktop launchers and other applications can invoke the CLI or use the API. Quickshell is an example integration, not a dependency.
+- **CLI:** configures roots and extractors, syncs the index, runs hybrid search and OCR, queries calendars, and reports diagnostics.
+- **Indexing pipeline:** scans configured filesystem roots, computes BLAKE3 content hashes, extracts plain text, resilient ZIP/XML Office & eBook text, Poppler PDF pages, and `scrvn2write` handwritten/canvas notebook pages.
+- **Multimodal pipeline:** runs PP-OCR printed-text recognition, Texo formula recognition (LaTeX), optional image captioning, and optional MiniLM/CLIP vector embeddings.
+- **SQLite storage:** stores indexed files, per-page PDF and handwritten-note text/previews, FTS5 tables, sparse TF-IDF postings, dense embeddings, saved knowledge tables (for external plain-text/knowledge feeders), and background job state.
+- **Hybrid retrieval:** combines filename/path matching, SQLite FTS5/BM25, sparse TF-IDF/math tokens, and optional MiniLM/CLIP dense vectors via reciprocal-rank fusion (RRF).
+- **Headless HTTP API (`dsearch serve`):** exposes loopback-only search, compact launcher projection, preview lookup, status, settings, and calendar endpoints secured by a local bearer token.
 
 ## Local-first data flow
 
-Filesystem content is indexed on the machine where dsearch runs. Browser content is captured by the extension when the user enables capture or requests a manual capture. The extension posts content to the configured local dsearch endpoint.
+All indexing, OCR, thumbnail extraction, and embedding inference run locally. `dsearch` stores its SQLite index and preview cache under `paths.state_dir` (default `~/.local/state/dsearch`) and model weights under `paths.models_dir` (default `~/.local/share/dsearch/models`).
 
-dsearch stores its index in SQLite and keeps model files below `DSEARCH_MODELS_DIR` (default `~/.local/share/dsearch/models`). Ollama is a separate local service. The default workflow does not require a hosted dsearch account or cloud inference endpoint.
+The HTTP service binds to loopback (`127.0.0.1:17891`) by default and requires bearer authentication on all non-health routes.
 
-The HTTP service binds to loopback by default. API write routes require authentication, and browser extension pairing uses a local API token. Treat that token as a credential: anyone who obtains it can call protected API routes.
+## Modalities & document formats
 
-## Runtime and resource budget
+- **Plain text & code:** direct UTF-8 read with line-level match location.
+- **Office & eBooks (`.epub`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.ods`, `.odp`, `.odg`, `.odf`):** pure-Rust `zip` + `quick-xml` extraction with streaming local-file-header recovery for truncated archives, intra-word run preservation, EPUB cover extraction, and Office embedded thumbnail caching.
+- **Handwritten & canvas notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`):** uses `scrvn2write` to inspect pages, extract native text, temporarily render high-contrast `--ocr` PNGs for OCR (cleaned up immediately after OCR), store per-page text and dense vectors, and serve embedded `.scrvn` root thumbnails (or rendered page thumbnails).
+- **PDFs:** one-pass Poppler text extraction; image-only pages are rendered on demand for OCR.
+- **Images:** PP-OCR text, Texo math LaTeX, optional captions, and CLIP ViT-B/32 visual vectors.
+- **Text vectors:** quantized all-MiniLM-L6-v2 embeddings for documents, notes, and OCR'd content.
 
-The default CPU inference budget is two threads and one small image batch at a time. Image indexing runs at low process priority. PDF extraction is bounded by the configured page limit, and previews are rendered only for scanned-page OCR or final visible PDF search results. Worker duration and resident memory are recorded for diagnostics.
+## Index integrity & dependency guard
 
-Model objects remain resident until their process exits. One-shot commands such as `dsearch index embed` naturally release them on exit. A long-running daemon retains models it has loaded. Semantic indexing is opt-in because it adds model downloads, CPU work and memory pressure.
-
-## Modalities
-
-- **Printed text:** PP-OCR detector and recognizer through the Rust `pure-onnx-ocr` pipeline.
-- **Equations:** Texo OCR, a Rust-native formula recognizer that accepts formula crops and emits LaTeX. It is not a page-layout OCR engine.
-- **Handwriting:** mathematical expressions are supported by Texo, but dsearch does not claim a dedicated handwritten-prose recognizer.
-- **PDFs:** extract embedded text first. Image-only pages are rendered and sent through OCR. Page number, text and preview metadata are stored separately from the parent file.
-- **Images:** OCR, optional captions and visual embeddings are separate channels.
-- **Text vectors:** quantized MiniLM embeddings for document passages.
-- **Cross-modal vectors:** CLIP ViT-B/32 text and image encoders share a space, allowing text queries to retrieve visually relevant images.
-
-## Index integrity
-
-dsearch uses BLAKE3 content hashes rather than relying only on file size and modification time. Filesystem events trigger incremental jobs; periodic root reconciliation repairs dropped events. Deletes remove related page, embedding, FTS and cache rows transactionally. New files can become lexically searchable before expensive OCR or embedding work finishes.
-
-## Compatibility and integration boundary
-
-SQLite schema changes are additive migrations. Existing document rows remain valid as page, vector, web and conversation tables are introduced. Rebuild vector data with `dsearch index embed`; lexical search remains available while optional model files are missing or inference fails.
-
-dsearch does not require Quickshell, Hyprland, Wayland or a particular browser. A client can use the CLI for one-shot operations or the local HTTP API for interactive workflows. Desktop-specific behaviours belong in the integration layer, not in the core indexing and retrieval engine.
+- Startup dependency verification ensures required external tools (`scrvn2write` when `indexing.notes.enabled = true`, Poppler utilities when `indexing.pdf.enabled = true`) are installed before running indexing/search/daemon commands.
+- Additive SQLite schema migrations preserve existing indexes while cleanly triggering re-extraction when new format extractors are introduced (v7 → v8).
+- Deletes remove related page, embedding, FTS, and cache rows transactionally.

@@ -73,7 +73,7 @@ fn probe_local_api_health(bind_address: &str) -> (bool, String) {
             return (
                 false,
                 format!(
-                    "local API not listening at http://{bind_address}; start `dsearch serve` for browser extension connectivity"
+                    "local API not listening at http://{bind_address}; start `dsearch serve` for launcher/API connectivity"
                 ),
             );
         }
@@ -189,7 +189,7 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         }
     }
 
-    // 2. External PDF dependencies
+    // 2. External PDF & handwritten-note dependencies
     for binary in ["pdfinfo", "pdftotext", "pdftoppm"] {
         let available = command_available(binary);
         check(
@@ -199,6 +199,31 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
                 "found in PATH".into()
             } else {
                 "missing from PATH; PDF indexing/previews will be unavailable".into()
+            },
+        );
+    }
+    {
+        let bin = cfg.settings.indexing.notes.binary.trim();
+        let resolved = crate::config::resolve_executable(bin);
+        let available = resolved.is_some();
+        check(
+            "dependency:scrvn2write",
+            available || !cfg.settings.indexing.notes.enabled,
+            if let Some(p) = resolved {
+                format!(
+                    "found at {} (handwritten notes {:?} indexing & OCR {})",
+                    p.display(),
+                    cfg.settings.indexing.notes.extensions,
+                    if cfg.settings.indexing.notes.enabled {
+                        "enabled"
+                    } else {
+                        "disabled in config"
+                    }
+                )
+            } else {
+                format!(
+                    "missing ('{bin}'); install via `make -C ~/Projects/scrvn2write install` or disable with `dsearch config set indexing.notes.enabled false`"
+                )
             },
         );
     }
@@ -282,12 +307,12 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         );
     }
 
-    // 4. Browser extension connectivity (API token + local server probe + web rules)
+    // 4. Local API connectivity (API token + headless server probe)
     let token_path = cfg.state_dir.join("dsearch-api-token");
     if args.fix && !token_path.is_file() {
         if serve_cmd::ensure_api_token(cfg).is_ok() {
             fixes_applied.push(format!(
-                "initialised browser extension API token at {}",
+                "initialised local API token at {}",
                 token_path.display()
             ));
         }
@@ -314,31 +339,19 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         }
     }
     check(
-        "browser-extension:api-token",
+        "api:token",
         token_valid,
         if token_valid {
-            format!("valid pairing token at {}", token_path.display())
+            format!("valid local API token at {}", token_path.display())
         } else {
             format!(
-                "missing or invalid API token at {}; run `dsearch doctor --fix` or `dsearch --print-api-token`",
+                "missing or invalid API token at {}; run `dsearch doctor --fix`",
                 token_path.display()
             )
         },
     );
     let (api_ok, api_detail) = probe_local_api_health(&cfg.settings.frontend.bind_address);
-    check("browser-extension:local-api", api_ok, api_detail);
-    check(
-        "browser-extension:web-capture",
-        cfg.settings.web.enabled,
-        if cfg.settings.web.enabled {
-            format!(
-                "enabled (auto_index={}, bind={})",
-                cfg.settings.web.auto_index, cfg.settings.frontend.bind_address
-            )
-        } else {
-            "web capture is disabled in config (web.enabled=false)".into()
-        },
-    );
+    check("api:local-server", api_ok, api_detail);
 
     // 5. Stale lock files
     let (img_lock_ok, img_lock_detail) = check_and_fix_stale_pid(
@@ -497,7 +510,7 @@ mod tests {
         assert!(checks.iter().any(|c| c["name"] == "system:inotify-watches"));
         assert!(checks
             .iter()
-            .any(|c| c["name"] == "browser-extension:api-token" && c["ok"] == true));
+            .any(|c| c["name"] == "api:token" && c["ok"] == true));
         let _ = fs::remove_dir_all(root);
     }
 }

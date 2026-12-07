@@ -33,7 +33,6 @@ pub struct DsearchSettings {
     pub indexing: IndexingConfig,
     pub models: ModelsConfig,
     pub resources: ResourceConfig,
-    pub answer: AnswerConfig,
     pub calendar: CalendarConfig,
     pub watch: WatchConfig,
     pub frontend: FrontendConfig,
@@ -64,6 +63,8 @@ pub struct SearchConfig {
 #[serde(default)]
 pub struct IndexingConfig {
     pub pdf: PdfIndexingConfig,
+    pub notes: NotesIndexingConfig,
+    pub documents: DocumentIndexingConfig,
     pub images: ImageIndexingConfig,
     pub embeddings_enabled: bool,
 }
@@ -74,6 +75,59 @@ pub struct PdfIndexingConfig {
     pub enabled: bool,
     pub ocr_scanned_pages: bool,
     pub page_limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotesIndexingConfig {
+    pub enabled: bool,
+    pub ocr_pages: bool,
+    pub page_limit: usize,
+    pub binary: String,
+    pub extensions: Vec<String>,
+}
+
+impl NotesIndexingConfig {
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        let low = ext.trim_start_matches('.').to_ascii_lowercase();
+        self.extensions
+            .iter()
+            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&low))
+    }
+
+    pub fn matches_path(&self, path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| self.matches_extension(ext))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocumentIndexingConfig {
+    pub enabled: bool,
+    pub epub: bool,
+    pub docx: bool,
+    pub pptx: bool,
+    pub xlsx: bool,
+    pub odf: bool,
+}
+
+impl DocumentIndexingConfig {
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "epub" => self.epub,
+            "docx" => self.docx,
+            "pptx" => self.pptx,
+            "xlsx" => self.xlsx,
+            "odt" | "ods" | "odp" | "odg" | "odf" => self.odf,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,25 +167,6 @@ pub struct ResourceConfig {
     pub pause_on_battery: bool,
     /// Pause heavy ML tasks when 1-minute load average per CPU core exceeds this threshold (0.0 = disabled).
     pub max_cpu_load_per_core: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AnswerConfig {
-    pub provider: String,
-    pub endpoint: String,
-    pub model: String,
-    pub retrieval_limit: usize,
-    pub candidate_limit: usize,
-    pub max_query_variants: usize,
-    pub min_query_chars: usize,
-    pub context_chars_per_passage: usize,
-    pub context_window: usize,
-    pub max_output_tokens: usize,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub repeat_penalty: f32,
-    pub timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,7 +270,6 @@ impl Default for DsearchSettings {
             indexing: IndexingConfig::default(),
             models: ModelsConfig::default(),
             resources: ResourceConfig::default(),
-            answer: AnswerConfig::default(),
             watch: WatchConfig::default(),
             frontend: FrontendConfig::default(),
             web: WebConfig::default(),
@@ -295,6 +329,8 @@ impl Default for IndexingConfig {
     fn default() -> Self {
         Self {
             pdf: PdfIndexingConfig::default(),
+            notes: NotesIndexingConfig::default(),
+            documents: DocumentIndexingConfig::default(),
             images: ImageIndexingConfig::default(),
             embeddings_enabled: false,
         }
@@ -306,6 +342,29 @@ impl Default for PdfIndexingConfig {
             enabled: true,
             ocr_scanned_pages: true,
             page_limit: 500,
+        }
+    }
+}
+impl Default for NotesIndexingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ocr_pages: true,
+            page_limit: 200,
+            binary: "scrvn2write".into(),
+            extensions: vec!["scrvn".into(), "xopp".into(), "rnote".into(), "svgz".into()],
+        }
+    }
+}
+impl Default for DocumentIndexingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            epub: true,
+            docx: true,
+            pptx: true,
+            xlsx: true,
+            odf: true,
         }
     }
 }
@@ -357,26 +416,6 @@ impl Default for ResourceConfig {
             ionice_idle: true,
             pause_on_battery: true,
             max_cpu_load_per_core: 0.85,
-        }
-    }
-}
-impl Default for AnswerConfig {
-    fn default() -> Self {
-        Self {
-            provider: "ollama".into(),
-            endpoint: "http://127.0.0.1:11434".into(),
-            model: "qwen3.5:2b-q4_K_M".into(),
-            retrieval_limit: 8,
-            candidate_limit: 16,
-            max_query_variants: 6,
-            min_query_chars: 3,
-            context_chars_per_passage: 1600,
-            context_window: 4096,
-            max_output_tokens: 180,
-            temperature: 0.0,
-            top_p: 0.7,
-            repeat_penalty: 1.08,
-            timeout_seconds: 60,
         }
     }
 }
@@ -548,6 +587,24 @@ impl AppConfig {
             .inference_threads
             .clamp(1, settings.resources.max_inference_threads.clamp(1, 8));
         settings.indexing.pdf.page_limit = settings.indexing.pdf.page_limit.clamp(1, 500);
+        settings.indexing.notes.page_limit = settings.indexing.notes.page_limit.clamp(1, 500);
+        if settings.indexing.notes.binary.trim().is_empty() {
+            settings.indexing.notes.binary = NotesIndexingConfig::default().binary;
+        } else {
+            let expanded = expand_home(Path::new(settings.indexing.notes.binary.trim()), &home);
+            settings.indexing.notes.binary = expanded.to_string_lossy().into_owned();
+        }
+        settings.indexing.notes.extensions = settings
+            .indexing
+            .notes
+            .extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if settings.indexing.notes.extensions.is_empty() {
+            settings.indexing.notes.extensions = NotesIndexingConfig::default().extensions;
+        }
         settings.indexing.images.batch_size = settings.indexing.images.batch_size.clamp(1, 4);
         settings.indexing.images.min_file_bytes = settings.indexing.images.min_file_bytes.max(1);
         settings.indexing.images.max_file_bytes = settings
@@ -555,20 +612,6 @@ impl AppConfig {
             .images
             .max_file_bytes
             .max(settings.indexing.images.min_file_bytes);
-        settings.answer.retrieval_limit = settings.answer.retrieval_limit.clamp(1, 16);
-        settings.answer.context_chars_per_passage =
-            settings.answer.context_chars_per_passage.clamp(100, 12000);
-        settings.answer.context_window = settings.answer.context_window.clamp(512, 32768);
-        settings.answer.max_output_tokens = settings.answer.max_output_tokens.clamp(16, 2048);
-        settings.answer.timeout_seconds = settings.answer.timeout_seconds.clamp(5, 300);
-        if settings.answer.model.trim().is_empty() {
-            settings.answer.model = AnswerConfig::default().model;
-        }
-        if settings.answer.endpoint.trim().is_empty() {
-            settings.answer.endpoint = AnswerConfig::default().endpoint;
-        }
-        settings.answer.candidate_limit = settings.answer.candidate_limit.clamp(1, 100);
-        settings.answer.max_query_variants = settings.answer.max_query_variants.clamp(1, 12);
         settings.watch.debounce_ms = settings.watch.debounce_ms.clamp(50, 5000);
         settings.watch.reconcile_interval_seconds =
             settings.watch.reconcile_interval_seconds.clamp(5, 3600);
@@ -648,6 +691,88 @@ impl AppConfig {
         let content = toml::to_string_pretty(settings).map_err(|e| e.to_string())?;
         fs::write(&self.config_path, content).map_err(|e| e.to_string())
     }
+
+    pub fn missing_required_dependencies(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if self.settings.indexing.notes.enabled {
+            let bin = self.settings.indexing.notes.binary.trim();
+            if resolve_executable(bin).is_none() {
+                missing.push(format!(
+                    "scrvn2write (configured binary: '{bin}') is not installed or not executable. \
+                     Install it with `make -C ~/Projects/scrvn2write install` (requires Odin + libzstd/zlib/cairo/poppler-glib), \
+                     or disable handwritten note indexing with `dsearch config set indexing.notes.enabled false`."
+                ));
+            }
+        }
+        if self.settings.indexing.pdf.enabled {
+            let missing_pdf: Vec<&str> = ["pdfinfo", "pdftotext", "pdftoppm"]
+                .into_iter()
+                .filter(|b| resolve_executable(b).is_none())
+                .collect();
+            if !missing_pdf.is_empty() {
+                missing.push(format!(
+                    "Poppler utilities missing ({}) required for PDF indexing. \
+                     Install poppler (e.g. `sudo pacman -S poppler`), or disable PDF indexing with `dsearch config set indexing.pdf.enabled false`.",
+                    missing_pdf.join(", ")
+                ));
+            }
+        }
+        missing
+    }
+
+    pub fn ensure_required_dependencies(&self) -> crate::error::Result<()> {
+        let missing = self.missing_required_dependencies();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(crate::error::DsearchError::ExternalTool(format!(
+            "Missing required dependencies — dsearch cannot run until unavailable dependencies are installed or disabled in {}:\n- {}",
+            self.config_path.display(),
+            missing.join("\n- ")
+        )))
+    }
+}
+
+pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_exec = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(p)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    let candidate = PathBuf::from(trimmed);
+    if trimmed.contains('/') {
+        return is_exec(&candidate).then_some(candidate);
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let full = dir.join(trimmed);
+            if is_exec(&full) {
+                return Some(full);
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let local = home.join(".local/bin").join(trimmed);
+        if is_exec(&local) {
+            return Some(local);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -657,21 +782,18 @@ mod tests {
     #[test]
     fn partial_toml_preserves_unmentioned_defaults() {
         let settings: DsearchSettings =
-            toml::from_str("[answer]\nmodel = \"qwen3.5:2b-q4_K_M\"\n").unwrap();
-        assert_eq!(settings.answer.model, "qwen3.5:2b-q4_K_M");
+            toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
+        assert_eq!(settings.search.default_limit, 35);
         assert!(settings.indexing.pdf.enabled);
         assert!(settings.indexing.pdf.ocr_scanned_pages);
         assert!(settings.indexing.images.enabled);
         assert!(settings.indexing.images.ocr);
         assert_eq!(settings.search.scan_max_depth, 6);
-        assert_eq!(settings.answer.retrieval_limit, 8);
     }
 
     #[test]
     fn default_configuration_is_local_and_resource_bounded() {
         let settings = DsearchSettings::default();
-        assert_eq!(settings.answer.provider, "ollama");
-        assert_eq!(settings.answer.endpoint, "http://127.0.0.1:11434");
         assert_eq!(settings.models.inference_threads, 2);
         assert_eq!(settings.resources.max_inference_threads, 2);
         assert!(settings.indexing.pdf.ocr_scanned_pages);
@@ -686,5 +808,33 @@ mod tests {
             expand_home(Path::new("/mnt/data"), &home),
             PathBuf::from("/mnt/data")
         );
+    }
+
+    #[test]
+    fn notes_and_documents_config_defaults_and_dependency_guard() {
+        let mut settings = DsearchSettings::default();
+        assert!(settings.indexing.notes.enabled);
+        assert!(settings.indexing.notes.ocr_pages);
+        assert_eq!(settings.indexing.notes.binary, "scrvn2write");
+        assert!(settings.indexing.notes.matches_extension("scrvn"));
+        assert!(settings.indexing.notes.matches_extension("xopp"));
+        assert!(settings.indexing.notes.matches_extension("rnote"));
+        assert!(settings.indexing.notes.matches_extension("svgz"));
+        assert!(settings.indexing.documents.matches_extension("epub"));
+        assert!(settings.indexing.documents.matches_extension("docx"));
+        assert!(settings.indexing.documents.matches_extension("pptx"));
+        assert!(settings.indexing.documents.matches_extension("odt"));
+
+        settings.indexing.pdf.enabled = false;
+        settings.indexing.notes.enabled = true;
+        settings.indexing.notes.binary = "/nonexistent/path/to/scrvn2write".into();
+        let mut cfg = AppConfig::load().unwrap();
+        cfg.settings = settings;
+        let err = cfg.ensure_required_dependencies().unwrap_err();
+        assert!(err.to_string().contains("scrvn2write"));
+        assert!(err.to_string().contains("Projects/scrvn2write"));
+
+        cfg.settings.indexing.notes.enabled = false;
+        assert!(cfg.ensure_required_dependencies().is_ok());
     }
 }

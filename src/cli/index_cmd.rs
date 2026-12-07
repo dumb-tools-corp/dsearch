@@ -56,6 +56,8 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
     );
     let extractor = CompositeTextExtractor {
         images: cfg.settings.indexing.images.clone(),
+        notes: cfg.settings.indexing.notes.clone(),
+        documents: cfg.settings.indexing.documents.clone(),
     };
     let idle_timeout =
         std::time::Duration::from_secs(cfg.settings.resources.model_idle_timeout_seconds);

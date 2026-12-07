@@ -7,21 +7,15 @@ use crate::adapters::wayland::hyprland::HyprlandDesktop;
 use crate::application::calendar_service::CalendarService;
 use crate::application::query_service::{unified_search, UnifiedSearchHit};
 use crate::application::resources::read_daemon_events;
-use crate::cli::{answer_cmd, status_cmd};
+use crate::cli::status_cmd;
 use crate::config::AppConfig;
 use crate::domain::search::filters::ParsedQuery;
 use serde_json::{json, Value};
 use std::fs;
-use std::process::Command;
-use std::thread;
 use tiny_http::Request;
 
-pub(super) fn health(request: Request, cfg: &AppConfig) {
-    http::json(
-        request,
-        200,
-        json!({"status": "ok", "model": cfg.settings.answer.model}),
-    );
+pub(super) fn health(request: Request, _cfg: &AppConfig) {
+    http::json(request, 200, json!({"status": "ok"}));
 }
 
 pub(super) fn status(request: Request, cfg: &AppConfig) {
@@ -85,58 +79,6 @@ pub(super) fn events(request: Request, cfg: &AppConfig, url: &str) {
         .unwrap_or(0);
     let list = read_daemon_events(&cfg.state_dir, since);
     http::json(request, 200, json!({"events": list}));
-}
-
-pub(super) fn models(request: Request, cfg: &AppConfig) {
-    let endpoint = cfg.settings.answer.endpoint.trim_end_matches('/');
-    let output = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--connect-timeout",
-            "2",
-            "--max-time",
-            "5",
-            &format!("{endpoint}/api/tags"),
-        ])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            match serde_json::from_slice::<Value>(&output.stdout) {
-                Ok(value) => {
-                    let models = value
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    http::json(
-                        request,
-                        200,
-                        json!({"models": models, "selected": cfg.settings.answer.model}),
-                    );
-                }
-                Err(error) => http::json(
-                    request,
-                    502,
-                    json!({"error": format!("Ollama returned invalid model data: {error}")}),
-                ),
-            }
-        }
-        Ok(output) => http::json(
-            request,
-            502,
-            json!({
-                "error": String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                "selected": cfg.settings.answer.model
-            }),
-        ),
-        Err(error) => http::json(
-            request,
-            502,
-            json!({"error": format!("could not query Ollama models: {error}")}),
-        ),
-    }
 }
 
 pub(super) fn get_settings(request: Request) {
@@ -340,61 +282,6 @@ pub(super) fn preview(request: Request, cfg: &AppConfig, store: &KnowledgeStore,
             }
         }
     }
-}
-
-/// SSE endpoint streaming early retrieved citations (`event: sources`) immediately
-/// before LLM token generation (`event: delta`) and final completion (`event: done`).
-pub(super) fn answer_stream(request: Request, cfg: &AppConfig, url: &str) {
-    let query = http::query_parameter(url, "q").unwrap_or_default();
-    if query.trim().is_empty() {
-        http::json(
-            request,
-            400,
-            json!({"error": "query parameter q is required"}),
-        );
-        return;
-    }
-    let model = http::query_parameter(url, "model");
-    let limit = http::query_parameter(url, "limit").and_then(|v| v.parse::<usize>().ok());
-    let grounding = http::query_parameter(url, "grounding")
-        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
-        .unwrap_or(true);
-    let conversation = http::query_parameter(url, "conversation");
-
-    let (writer, reader) = http::sse_channel();
-    let worker_cfg = cfg.clone();
-    thread::spawn(move || {
-        let outcome = answer_cmd::stream_rag_in_process(
-            &worker_cfg,
-            &query,
-            model.as_deref(),
-            limit,
-            grounding,
-            conversation.as_deref(),
-            |sources| {
-                let _ = writer.send_event("sources", &json!({"sources": sources}));
-            },
-            |chars| {
-                let _ = writer.send_event("thinking", &json!({"chars": chars}));
-            },
-            |delta| {
-                let _ = writer.send_event("delta", &json!({"text": delta}));
-            },
-        );
-        match outcome {
-            Ok(final_payload) => {
-                let _ = writer.send_event("done", &final_payload);
-            }
-            Err(error) => {
-                let _ = writer.send_event(
-                    "error",
-                    &json!({"status": "error", "error": error.to_string()}),
-                );
-            }
-        }
-    });
-
-    http::respond_sse(request, reader);
 }
 
 #[cfg(test)]

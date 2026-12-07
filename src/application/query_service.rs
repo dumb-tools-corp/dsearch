@@ -343,7 +343,26 @@ pub fn unified_search(
             Duration::from_secs(cfg.settings.resources.model_idle_timeout_seconds),
         );
         let service = QueryService::new(&repo, &embeddings);
-        let files = service.search_parsed(&parsed, limit, "all", semantic)?;
+        let mut files = service.search_parsed(&parsed, limit, "all", semantic)?;
+        let note_bin = cfg.settings.indexing.notes.binary.as_str();
+        for hit in &mut files {
+            if hit.preview.is_empty() && !hit.is_dir {
+                let p = std::path::Path::new(&hit.path);
+                if hit.page.is_some()
+                    || crate::adapters::fs::text_extract::is_note_document_path(p)
+                    || crate::adapters::fs::text_extract::is_office_document_path(p)
+                {
+                    if let Some(preview) = crate::adapters::fs::text_extract::render_document_preview(
+                        p,
+                        hit.page,
+                        &cfg.state_dir,
+                        note_bin,
+                    ) {
+                        hit.preview = preview;
+                    }
+                }
+            }
+        }
         for hit in files {
             let explain = if include_explain { hit.explain } else { None };
             results.push(UnifiedSearchHit {
@@ -387,6 +406,15 @@ fn reciprocal_rank_fusion(channels: Vec<Vec<SearchHit>>, limit: usize) -> Vec<Se
             entry.1 += contribution;
             if entry.0.snippet.is_empty() && !hit.snippet.is_empty() {
                 entry.0.snippet = hit.snippet;
+            }
+            if entry.0.preview.is_empty() && !hit.preview.is_empty() {
+                entry.0.preview = hit.preview;
+            }
+            if entry.0.page.is_none() && hit.page.is_some() {
+                entry.0.page = hit.page;
+            }
+            if entry.0.line.is_none() && hit.line.is_some() {
+                entry.0.line = hit.line;
             }
             if entry.0.mtime.is_none() {
                 entry.0.mtime = hit.mtime;

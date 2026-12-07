@@ -169,8 +169,12 @@ impl<'a> SyncService<'a> {
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case("pdf"))
                     .unwrap_or(false);
+            let is_note = !entry.is_dir
+                && self.cfg.settings.indexing.notes.enabled
+                && self.cfg.settings.indexing.notes.matches_path(&entry.path);
+            let is_paged_doc = (is_pdf && self.cfg.settings.indexing.pdf.enabled) || is_note;
             let is_indexable_content =
-                is_img || is_pdf || self.extractor.is_extractable_text(&entry.path, entry.size);
+                is_img || is_paged_doc || self.extractor.is_extractable_text(&entry.path, entry.size);
             // Metadata is a cheap first signal. Re-hash unchanged files only
             // during full verification and only when their content is actually
             // indexable, avoiding gigabytes of disk I/O on every watcher event.
@@ -178,7 +182,7 @@ impl<'a> SyncService<'a> {
                 && (metadata_changed
                     || !content_hashes.contains_key(&p_str)
                     || (verify_unchanged_hashes && is_indexable_content));
-            let current_hash = if needs_hash {
+            let mut current_hash = if needs_hash {
                 hash_file_blake3(&entry.path).ok()
             } else {
                 content_hashes.get(&p_str).cloned()
@@ -202,9 +206,9 @@ impl<'a> SyncService<'a> {
                         .unwrap_or(false);
                     let text_missing = text_available && !text_embedded.contains(&p_str);
                     clip_missing || text_missing
-                } else if is_pdf {
-                    // Existing PDF text is backfilled by dsearch index embed.
-                    // Do not mistake a missing vector for a reason to rerun Poppler/OCR.
+                } else if is_paged_doc {
+                    // Existing paged document text is backfilled by dsearch index embed.
+                    // Do not mistake a missing vector for a reason to rerun Poppler/scrvn2write/OCR.
                     false
                 } else {
                     // Binary or empty files produce no body text and can never
@@ -219,14 +223,14 @@ impl<'a> SyncService<'a> {
             let content_changed = file_changed || embedding_missing;
 
             if !entry.is_dir && content_changed {
-                if file_changed && is_pdf && entry.size > 0 {
+                if file_changed && is_paged_doc && entry.size > 0 {
                     self.repo.enqueue_model_job(&p_str, "pdf_pages")?;
                 } else if file_changed && is_img {
                     self.repo.enqueue_model_job(&p_str, "image_ocr")?;
                 }
-                // For non-empty PDFs, only commit the new digest after a
+                // For non-empty paged docs (PDFs / notes), only commit the new digest after a
                 // successful page pass or after permanent retry exhaustion.
-                if !is_pdf || entry.size == 0 {
+                if !is_paged_doc || entry.size == 0 {
                     if let Some(hash) = current_hash.as_deref() {
                         self.repo
                             .upsert_content_hash(&p_str, hash, entry.size, entry.mtime)?;
@@ -313,69 +317,135 @@ impl<'a> SyncService<'a> {
                 }
                 let body = if entry.is_dir {
                     String::new()
-                } else if self.cfg.settings.indexing.pdf.enabled && is_pdf && entry.size > 0 {
+                } else if is_paged_doc && entry.size > 0 {
                     if !self.repo.claim_model_job(&p_str, "pdf_pages")? {
                         continue;
                     }
                     let pdf_started = Instant::now();
-                    let pages = crate::adapters::fs::text_extract::extract_pdf_pages(
-                        &entry.path,
-                        &self.cfg.state_dir,
-                        self.cfg.pdf_page_limit,
-                    );
+                    let note_bin = self.cfg.settings.indexing.notes.binary.as_str();
+                    let pages = if is_note {
+                        crate::adapters::fs::text_extract::extract_note_pages_with_bin(
+                            &entry.path,
+                            note_bin,
+                            self.cfg.settings.indexing.notes.page_limit,
+                        )
+                    } else {
+                        crate::adapters::fs::text_extract::extract_pdf_pages(
+                            &entry.path,
+                            &self.cfg.state_dir,
+                            self.cfg.pdf_page_limit,
+                        )
+                    };
                     let hash = current_hash
                         .clone()
                         .or_else(|| hash_file_blake3(&entry.path).ok())
                         .unwrap_or_default();
+                    if !hash.is_empty() && current_hash.is_none() {
+                        current_hash = Some(hash.clone());
+                    }
+                    let is_svgz = entry
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("svgz"))
+                        .unwrap_or(false);
+                    // Non-Write `.svgz` files (e.g. vector icons) return 0 pages; commit filename
+                    // cleanly without burning retry attempts.
+                    if is_note && is_svgz && pages.is_empty() {
+                        self.repo.complete_model_job(&p_str, "pdf_pages")?;
+                        if !hash.is_empty() {
+                            self.repo
+                                .upsert_content_hash(&p_str, &hash, entry.size, entry.mtime)?;
+                            content_hashes.insert(p_str.clone(), hash);
+                        }
+                        String::new()
+                    } else {
                     let mut indexed = Vec::with_capacity(pages.len());
                     let mut extraction_failed = false;
                     for (page_no, mut page_text, preview_path) in pages {
                         let page_allow_ml = allow_heavy_ml && !self.heavy_ml_guard().paused;
-                        let preview_path = if page_text.trim().is_empty()
-                            && self.cfg.settings.indexing.pdf.ocr_scanned_pages
-                            && page_allow_ml
-                        {
-                            crate::adapters::fs::text_extract::render_pdf_page(
-                                &entry.path,
-                                page_no,
-                                &self.cfg.state_dir,
-                            )
-                            .unwrap_or(preview_path)
+                        // For handwritten/canvas notes (.scrvn/.xopp/.rnote/.svgz), temporarily
+                        // render high-contrast OCR PNGs via `scrvn2write --ocr`, run OCR, merge
+                        // with any native typed TextBox content, and remove the temp PNG.
+                        // For PDFs, only OCR image-only pages.
+                        let ocr_enabled = if is_note {
+                            self.cfg.settings.indexing.notes.ocr_pages
                         } else {
-                            preview_path
+                            self.cfg.settings.indexing.pdf.ocr_scanned_pages
                         };
-                        if page_text.trim().is_empty()
-                            && self.cfg.settings.indexing.pdf.ocr_scanned_pages
-                            && !preview_path.is_empty()
-                            && page_allow_ml
-                        {
+                        let needs_ocr = (is_note || page_text.trim().is_empty()) && ocr_enabled;
+                        let mut temp_ocr_file: Option<std::path::PathBuf> = None;
+                        let mut cached_preview = preview_path;
+                        let ocr_target: Option<std::path::PathBuf> = if needs_ocr && page_allow_ml {
+                            if is_note {
+                                let tmp = crate::adapters::fs::text_extract::render_note_page_for_ocr_temp(
+                                    &entry.path,
+                                    page_no,
+                                    note_bin,
+                                );
+                                temp_ocr_file = tmp.clone();
+                                tmp
+                            } else {
+                                if let Some(rendered) =
+                                    crate::adapters::fs::text_extract::render_pdf_page(
+                                        &entry.path,
+                                        page_no,
+                                        &self.cfg.state_dir,
+                                    )
+                                {
+                                    cached_preview = rendered;
+                                }
+                                if cached_preview.is_empty() {
+                                    None
+                                } else {
+                                    Some(std::path::PathBuf::from(&cached_preview))
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(target_img) = ocr_target.as_deref() {
                             let _permit = self.throttle.acquire();
-                            match self.ocr.ocr_boxes(Path::new(&preview_path)) {
+                            match self.ocr.ocr_boxes(target_img) {
                                 Ok(boxes) => {
-                                    page_text = boxes
+                                    let ocr_joined = boxes
                                         .into_iter()
                                         .map(|b| b.text)
                                         .collect::<Vec<_>>()
                                         .join("\n");
+                                    if !ocr_joined.trim().is_empty() {
+                                        if page_text.trim().is_empty() {
+                                            page_text = ocr_joined;
+                                        } else {
+                                            page_text.push('\n');
+                                            page_text.push_str(&ocr_joined);
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     eprintln!(
-                                        "dsearch: PDF page OCR failed for {p_str} page {page_no}: {error}"
+                                        "dsearch: page OCR failed for {p_str} page {page_no}: {error}"
                                     );
                                     extraction_failed = true;
                                 }
                             }
+                            if let Some(tmp) = temp_ocr_file.take() {
+                                let _ = fs::remove_file(tmp);
+                            }
                             std::thread::sleep(Duration::from_millis(100));
-                        } else if page_text.trim().is_empty()
-                            && self.cfg.settings.indexing.pdf.ocr_scanned_pages
-                        {
+                        } else if needs_ocr && page_text.trim().is_empty() {
+                            if let Some(tmp) = temp_ocr_file.take() {
+                                let _ = fs::remove_file(tmp);
+                            }
+                            // Only treat missing OCR as a failure if heavy ML was allowed
+                            // (or render failed); when paused on battery/load, defer cleanly.
                             extraction_failed = true;
                         }
-                        indexed.push((page_no, page_text, preview_path));
+                        indexed.push((page_no, page_text, cached_preview));
                     }
-                    // Preserve the last known-good page and document index if Poppler
+                    // Preserve the last known-good page and document index if Poppler/scrvn2write
                     // or OCR fails. The next sync retries up to the attempt cap, after
-                    // which we commit filename + digest so corrupt PDFs do not spin forever.
+                    // which we commit filename + digest so corrupt files do not spin forever.
                     if extraction_failed || indexed.is_empty() {
                         self.repo.fail_model_job(&p_str, "pdf_pages")?;
                         self.repo.record_worker_metric(
@@ -404,7 +474,7 @@ impl<'a> SyncService<'a> {
                         .upsert_content_hash(&p_str, &hash, entry.size, entry.mtime)?;
                     self.repo.complete_model_job(&p_str, "pdf_pages")?;
                     self.repo.record_worker_metric(
-                        "pdf_index",
+                        if is_note { "note_index" } else { "pdf_index" },
                         pdf_started.elapsed().as_millis() as u64,
                         current_rss_bytes(),
                         indexed.len(),
@@ -415,6 +485,7 @@ impl<'a> SyncService<'a> {
                         .map(|(n, text, _)| format!("[Page {n}] {text}"))
                         .collect::<Vec<_>>()
                         .join("\n")
+                    }
                 } else {
                     self.extractor.extract_text(&entry.path, entry.size)
                 };
@@ -426,7 +497,10 @@ impl<'a> SyncService<'a> {
                     let _permit = self.throttle.acquire();
                     match self.embeddings.embed_document(&body) {
                         Ok(vector) => {
-                            if let Some(hash) = current_hash.as_deref() {
+                            let embed_hash = current_hash
+                                .clone()
+                                .or_else(|| hash_file_blake3(&entry.path).ok());
+                            if let Some(hash) = embed_hash.as_deref() {
                                 self.repo.upsert_embedding(
                                     &p_str,
                                     TEXT_MODEL_ID,

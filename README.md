@@ -1,73 +1,64 @@
 # dsearch
 
-dsearch is a local-first knowledge and retrieval system written in Rust. It indexes files and readable web content, extracts text from documents and images, provides hybrid search, and answers questions from retrieved sources using a local language model.
+`dsearch` (v0.2.1) is a local-first file, document, handwritten-note, and multimodal search engine written in Rust. It indexes local directories, extracts text and thumbnails from Office/eBook archives and handwritten notebooks, runs local OCR and optional dense vector embeddings, and exposes a fast CLI and headless loopback HTTP API.
 
-dsearch is a standalone application with several entry points:
-- **CLI** for indexing, search, OCR, diagnostics, configuration and source-grounded answers.
-- **Local HTTP service and web frontend** for browsing saved knowledge, conversations, history and settings.
-- **Browser extension** for capturing readable articles and supported AI conversations.
-- **Integrations** for desktop launchers and other applications. Quickshell is one possible integration, not a runtime requirement.
+`dsearch` is a standalone application with two entry points:
+- **CLI** for indexing, hybrid lexical/semantic search, OCR, calendar queries, diagnostics, and configuration.
+- **Headless local HTTP API** (`dsearch serve`) for desktop launchers (such as Quickshell) and external client tools.
 
 ## Capabilities
 
 | Area | What it does |
 | --- | --- |
-| File indexing | Watches and synchronizes configured directories with incremental updates and content hashing |
-| Document extraction | Extracts text from supported files and indexes PDF pages |
-| Image understanding | Runs printed-text OCR and formula recognition; optional captions and embeddings |
-| Search | Combines lexical/FTS search with optional text and image semantic retrieval |
-| Personal knowledge | Stores captured articles, browser visits, conversations and answers in SQLite |
-| Local RAG | Retrieves relevant passages and asks a configured Ollama model to answer with source references |
-| Browser capture | Captures readable pages and supported rendered AI conversations |
-| API and frontend | Exposes a loopback HTTP API and bundled web interface |
-| Integrations | Provides CLI/API entry points for launchers and other clients |
+| File indexing | Watches and synchronizes configured directories via Linux `inotify` with incremental updates and BLAKE3 content hashing |
+| Document suite & eBooks | Resilient ZIP/XML extraction for `.epub` (including cover thumbnails and truncated-archive recovery), `.docx`, `.pptx`, `.xlsx`, and ODF (`.odt`, `.ods`, `.odp`, `.odg`, `.odf`) |
+| Handwritten & canvas notes | Integrates with `scrvn2write` to extract text, temporarily render high-contrast pages for OCR, store vectors, and provide page/embedded thumbnails for `.scrvn`, `.xopp`, `.rnote`, and `.svgz` |
+| PDF indexing | One-pass Poppler extraction, scanned-page OCR, per-page FTS5 search, and on-demand page thumbnails |
+| Image understanding | Local Rust PP-OCR printed text extraction, Texo formula OCR (LaTeX), optional captions, and CLIP visual embeddings |
+| Hybrid search | Combines filename matching, SQLite FTS5/BM25, sparse TF-IDF/math tokens, and optional MiniLM/CLIP dense vectors via reciprocal-rank fusion |
+| Query filters | Supports inline filters: `type:notes`, `type:ebook`, `type:office`, `type:slides`, `type:pdf`, `type:image`, `type:code`, `in:calendar`, `after:YYYY-MM` |
+| Headless HTTP API | Exposes loopback search, compact launcher projection, file previews, status, settings, and calendar endpoints |
 
 ## Quick start
 
 ### Requirements
 
-- Rust toolchain and Cargo to build from source.
-- Linux is the primary development and runtime target.
-- `make`, `zip`, `unzip` and Python 3 for the browser-extension packaging helper.
-- Ollama is optional and required only for local AI answer generation.
+- Rust toolchain and Cargo to build from source (Linux primary target).
+- **Poppler** (`pdfinfo`, `pdftotext`, `pdftoppm`) when `indexing.pdf.enabled = true`.
+- **[scrvn2write](https://github.com/oarabilekoore/scrvn2write)** (`make -C ~/Projects/scrvn2write install`) when `indexing.notes.enabled = true` (plus `bsdtar` for fast Zstd `.scrvn` root thumbnail extraction).
+- `dsearch` verifies required enabled dependencies on startup and prints an actionable install/disable notice if any are missing (while keeping `dsearch doctor` and `dsearch config` accessible).
 - OCR and semantic models are downloaded separately when their features are used.
 
 ### Build and install
 
 ~~~sh
-cargo build --release
 cargo test
 make install
 ~~~
 
-The default install target is `~/.local/bin/dsearch`. Ensure that directory is on your `PATH`. Run `make service` to install and enable the user systemd unit (`dsearch.service`).
+The default install target is `~/.local/bin/dsearch`. Ensure that directory is on your `PATH`. Run `make service` to install and enable the user systemd unit.
 
-To run from the checkout:
-
-~~~sh
-cargo run -- --help
-cargo run -- index sync
-~~~
-
-### Configure indexed directories
+### Configure indexed directories & file formats
 
 ~~~sh
 dsearch config init
 $EDITOR ~/.config/dsearch/config.toml
 ~~~
 
-Add directories under `[paths].roots`. Inspect effective settings with `dsearch config show`. See [Configuration](docs/CONFIGURATION.md).
+Configure roots under `[paths].roots`, handwritten notes under `[indexing.notes]`, and document formats under `[indexing.documents]`. Inspect effective settings with `dsearch config show`. See [Configuration](docs/CONFIGURATION.md).
 
 ### Index and search
 
 ~~~sh
 dsearch index sync
+dsearch query "type:notes double integral"
+dsearch query "type:ebook Kelsier"
+dsearch query "type:office Bernoulli"
 dsearch search "heat exchanger"
-dsearch query "throttling device"
 dsearch doctor
 ~~~
 
-Use `dsearch search` for broad cross-source search, including files, saved web pages, conversations and answers. Use `dsearch query` for document and multimodal retrieval.
+Use `dsearch search` for broad cross-source search (files, calendar, and saved knowledge). Use `dsearch query` for document, handwritten-note, and multimodal retrieval (`--explain` shows lexical & vector score breakdowns).
 
 ### OCR and semantic search
 
@@ -75,66 +66,40 @@ Use `dsearch search` for broad cross-source search, including files, saved web p
 make models
 dsearch ocr file ./scan.png
 dsearch ocr file ./equation.png --math
+dsearch config set indexing.embeddings_enabled true
 dsearch index embed
 dsearch query "heat exchanger" --semantic
 dsearch query --image ./diagram.png
 ~~~
 
-Semantic indexing is opt-in. Enable it in TOML before syncing if future syncs should maintain vectors. First use downloads model files; inference runs locally afterward. See [Model setup](docs/MODELS.md).
-
-### Local AI answers
-
-~~~sh
-ollama pull qwen3.5:2b-q4_K_M
-dsearch answer "Explain the throttling process"
-~~~
-
-dsearch retrieves local passages and asks Ollama to answer from that context. Answer generation is explicit; ordinary search does not invoke a language model. See [RAG answers](docs/RAG.md).
-
-### Web frontend and browser capture
-
-~~~sh
-dsearch --frontend
-make extension-package
-# Or choose an output directory:
-bash scripts/package-browser-extension.sh ~/Downloads/dsearch-extensions
-~~~
-
-The frontend is served locally. The extension package command creates a Firefox `.xpi` and Chrome-compatible `.zip`. Firefox normally requires Mozilla signing for permanent distribution. For local development, use Firefox's temporary add-on loader or extract the Chrome archive and load it unpacked. See the [extension guide](browser-extension/README.md).
+First use downloads model files into `~/.local/share/dsearch/models`; inference runs fully offline afterward. See [Model setup](docs/MODELS.md).
 
 ## Common commands
 
 | Command | Purpose |
 | --- | --- |
-| `dsearch index sync` | Synchronize configured file roots |
-| `dsearch index embed` | Backfill semantic vectors |
-| `dsearch search QUERY` | Search across indexed knowledge sources |
-| `dsearch query QUERY` | Search documents and multimodal content |
-| `dsearch query --image FILE` | Search with an image query |
-| `dsearch ocr file FILE` | Extract printed text from an image |
-| `dsearch answer QUESTION` | Generate a source-grounded local answer |
-| `dsearch serve` | Run the local HTTP service in the foreground |
-| `dsearch --frontend` | Start/open the bundled web frontend |
-| `dsearch doctor` | Inspect index, model and runtime health |
+| `dsearch index sync` | Synchronize configured file roots, documents, PDFs, and handwritten notes |
+| `dsearch index embed` | Backfill MiniLM text and CLIP image vectors |
+| `dsearch search QUERY` | Unified search across files, calendar, and saved knowledge |
+| `dsearch query QUERY` | Hybrid lexical + semantic document and multimodal search |
+| `dsearch query --image FILE` | Visual similarity search via CLIP |
+| `dsearch ocr file FILE` | Extract printed text (or `--math` LaTeX) from an image |
+| `dsearch daemon` | Run the Linux `inotify` watcher and incremental background indexer |
+| `dsearch serve` | Run the headless loopback HTTP API (`127.0.0.1:17891`) |
+| `dsearch status` | Show daemon health, queues, and resource pause state |
+| `dsearch doctor` | Inspect dependencies, models, SQLite integrity, and runtime health |
 | `dsearch config show` | Show effective configuration |
 
-Use `dsearch --help` and `dsearch COMMAND --help` for the authoritative command and option list for the installed build.
+Use `dsearch --help` and `dsearch COMMAND --help` for the authoritative command and option list.
 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Configuration](docs/CONFIGURATION.md)
+- [Indexing reliability and hybrid retrieval](docs/INDEXING_RELIABILITY.md)
 - [Local model setup](docs/MODELS.md)
-- [Personal knowledge frontend and browser capture](docs/PERSONAL_KNOWLEDGE.md)
-- [Local RAG answers](docs/RAG.md)
-- [Browser extension build and installation](browser-extension/README.md)
-
-## Project status and boundaries
-
-dsearch is under active development. Extraction quality varies by file format and website. AI-chat capture depends on rendered page structure and may need adapter updates as sites change. OCR and semantic retrieval depend on separately installed model files. Source-grounded answers can still be incomplete or incorrect if retrieval misses relevant material or the model misinterprets it.
-
-The service binds to loopback by default. Do not expose it to an untrusted network without reviewing the bind address, authentication and network security boundary.
+- [Local API and knowledge storage](docs/PERSONAL_KNOWLEDGE.md)
 
 ## License
 
-dsearch is distributed under AGPL-3.0-only. See [LICENSE](LICENSE). Model weights and bundled third-party components retain their upstream licenses.
+`dsearch` is distributed under AGPL-3.0-only. See [LICENSE](LICENSE). Model weights and third-party components retain their upstream licenses.

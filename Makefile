@@ -3,7 +3,7 @@ BINDIR ?= $(PREFIX)/bin
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 SERVICE_NAME := dsearch.service
 
-.PHONY: all build release run test check fmt fmt-check lint install models extension-package service uninstall clean help
+.PHONY: all build release run test check fmt fmt-check lint install models service uninstall clean help
 
 all: check test build
 
@@ -37,10 +37,6 @@ install: release
 models:
 	bash scripts/install-models.sh
 
-# Build Firefox XPI and Chrome-compatible ZIP without modifying source manifests.
-extension-package:
-	bash scripts/package-browser-extension.sh
-
 service: install
 	mkdir -p $(SYSTEMD_USER_DIR)
 	printf '%s\n' '[Unit]' 'Description=dsearch local knowledge service' 'After=graphical-session.target' '' '[Service]' 'Type=simple' 'ExecStart=$(BINDIR)/dsearch daemon' 'Restart=on-failure' 'RestartSec=2' 'Nice=15' '' '[Install]' 'WantedBy=default.target' > $(SYSTEMD_USER_DIR)/$(SERVICE_NAME)
@@ -68,7 +64,6 @@ help:
 	@echo "  make lint        Run Clippy"
 	@echo "  make install     Install release binary"
 	@echo "  make models      Install OCR models"
-	@echo "  make extension-package  Build Firefox XPI and Chrome ZIP"
 	@echo "  make service     Install and start user service"
 	@echo "  make uninstall   Stop service and remove installed binary"
 	@echo "  make clean       Clean build artefacts"

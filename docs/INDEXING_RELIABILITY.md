@@ -19,8 +19,17 @@ Python worker or PyTorch runtime is required.
   processing jobs are recovered after thirty minutes, and failures are retried.
 - Image OCR distinguishes a successful empty recognition from inference failure.
   Failed OCR preserves previous OCR text and remains pending for retry.
-- DOCX/ODT/EPUB/PPTX/XLSX XML extraction has per-member and aggregate
-  decompressed-byte limits.
+- DOCX/ODT/ODP/ODS/ODG/ODF/EPUB/PPTX/XLSX ZIP/XML extraction has per-member
+  and aggregate decompressed-byte limits, streaming local-file-header fallback
+  for truncated ZIP/EPUB archives, percent-decoded EPUB OPF paths, intra-word
+  run preservation, and cover/embedded thumbnail caching.
+- Handwritten/canvas notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`) integrate with
+  `scrvn2write` to extract native text, temporarily render high-contrast OCR
+  PNGs (removed immediately after OCR), store per-page FTS and dense text
+  vectors, and extract embedded `.scrvn` root thumbnails (including Zstd
+  members via `bsdtar`) or rendered page previews.
+- Startup dependency preflight verifies `scrvn2write` (when `indexing.notes.enabled`)
+  and Poppler tools (when `indexing.pdf.enabled`) before running non-diagnostic commands.
 - Math-aware tokenization retains single-letter variables inside expressions
   while continuing to discard ordinary one-letter prose tokens.
 - Optional quantized MiniLM document vectors provide semantic text retrieval.

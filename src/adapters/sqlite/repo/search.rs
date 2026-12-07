@@ -1,5 +1,7 @@
 use super::SqliteIndexRepository;
-use crate::adapters::fs::text_extract::is_plain_text_path;
+use crate::adapters::fs::text_extract::{
+    is_note_document_path, is_office_document_path, is_plain_text_path, render_document_preview,
+};
 use crate::domain::document::{is_image_extension, SearchHit};
 use crate::domain::search::ranker::{
     apply_phrase_bonus, best_pdf_page, collapse_whitespace, compute_lexical_breakdown,
@@ -26,74 +28,6 @@ pub struct FilePreviewRecord {
 }
 
 impl SqliteIndexRepository {
-    /// Retrieve individual PDF pages for grounded RAG answers. Unlike ordinary
-    /// launcher search, this returns multiple matching pages from one document.
-    pub fn search_pdf_passages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let tokens = tokenize_content(query);
-        let mut seen = HashSet::new();
-        let unique: Vec<String> = tokens
-            .into_iter()
-            .filter(|token| token.chars().count() >= 3 && seen.insert(token.clone()))
-            .take(8)
-            .collect();
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let fts_query = unique
-            .iter()
-            .map(|token| format!("\"{}\"*", token.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT path, page_no, bm25(pdf_pages_fts) AS rank,
-                    snippet(pdf_pages_fts, 2, '', '', '…', 36) AS snip
-             FROM pdf_pages_fts
-             WHERE pdf_pages_fts MATCH ?1
-             ORDER BY rank
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![fts_query, limit.max(1) as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, f64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-
-        let mut hits = Vec::new();
-        for row in rows {
-            let (path, page, rank, snippet) = row?;
-            let name = Path::new(&path)
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or(&path)
-                .to_string();
-            hits.push(SearchHit {
-                path,
-                name,
-                source: "doc".into(),
-                score: (-rank).max(0.0),
-                vec: 0.0,
-                fts: (-rank).max(0.0),
-                coverage: 1.0,
-                phrase: false,
-                snippet: collapse_whitespace(snippet.as_deref().unwrap_or("")),
-                is_dir: false,
-                page: Some(page),
-                line: None,
-                preview: String::new(),
-                mtime: None,
-                size: None,
-                explain: None,
-            });
-        }
-        Ok(hits)
-    }
-
     pub fn load_file_preview(&self, path: &str) -> Result<Option<FilePreviewRecord>> {
         let conn = self.connect()?;
         let row: Option<(String, i64, i64, i64, String, String, String, String)> = conn
@@ -429,16 +363,17 @@ impl SqliteIndexRepository {
         scored.truncate(limit);
 
         // Only render previews for the final visible result set, never every
-        // candidate PDF considered during ranking.
+        // candidate document considered during ranking.
         let cache_dir = self.db_path.parent().unwrap_or_else(|| Path::new("."));
         for item in &mut scored {
             if item.preview.is_empty() {
-                if let Some(page_no) = item.page {
-                    if let Some(preview) = crate::adapters::fs::text_extract::render_pdf_page(
-                        Path::new(&item.path),
-                        page_no,
-                        cache_dir,
-                    ) {
+                let p = Path::new(&item.path);
+                let is_note = is_note_document_path(p);
+                let is_office = is_office_document_path(p);
+                if item.page.is_some() || is_note || is_office {
+                    if let Some(preview) =
+                        render_document_preview(p, item.page, cache_dir, "scrvn2write")
+                    {
                         item.preview = preview;
                     }
                 }
@@ -743,7 +678,8 @@ fn enrich_search_hits(
             }
         }
 
-        if item.path.to_ascii_lowercase().ends_with(".pdf") {
+        let item_path = Path::new(&item.path);
+        if item.path.to_ascii_lowercase().ends_with(".pdf") || is_note_document_path(item_path) {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT page_no, body, preview_path FROM pdf_pages WHERE path = ?1 ORDER BY page_no",
             ) {

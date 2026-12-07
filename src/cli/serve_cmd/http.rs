@@ -1,101 +1,12 @@
-use super::assets;
 use crate::config::AppConfig;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid static HTTP header")
-}
-
-/// Chunked reader backed by an `mpsc` channel for low-overhead Server-Sent Events (SSE).
-pub(super) struct SseReader {
-    rx: Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for SseReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.buf.len() {
-            let n = (self.buf.len() - self.pos).min(out.len());
-            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        match self.rx.recv() {
-            Ok(chunk) => {
-                if chunk.is_empty() {
-                    return Ok(0);
-                }
-                let n = chunk.len().min(out.len());
-                out[..n].copy_from_slice(&chunk[..n]);
-                if n < chunk.len() {
-                    self.buf = chunk;
-                    self.pos = n;
-                } else {
-                    self.buf.clear();
-                    self.pos = 0;
-                }
-                Ok(n)
-            }
-            Err(_) => Ok(0),
-        }
-    }
-}
-
-pub(super) struct SseWriter {
-    tx: Sender<Vec<u8>>,
-}
-
-impl SseWriter {
-    pub(super) fn send_event(&self, event: &str, data: &Value) -> bool {
-        let frame = format!("event: {event}\ndata: {data}\n\n");
-        self.tx.send(frame.into_bytes()).is_ok()
-    }
-}
-
-pub(super) fn sse_channel() -> (SseWriter, SseReader) {
-    let (tx, rx) = mpsc::channel();
-    (
-        SseWriter { tx },
-        SseReader {
-            rx,
-            buf: Vec::new(),
-            pos: 0,
-        },
-    )
-}
-
-pub(super) fn respond_sse(request: Request, reader: SseReader) {
-    let origin = request
-        .headers()
-        .iter()
-        .find(|item| item.field.equiv("Origin"))
-        .map(|item| item.value.as_str().to_string());
-    let mut headers = vec![
-        header("Content-Type", "text/event-stream; charset=utf-8"),
-        header("Cache-Control", "no-cache, no-store"),
-        header("X-Accel-Buffering", "no"),
-    ];
-    if let Some(origin) = origin.filter(|value| {
-        value.starts_with("chrome-extension://")
-            || value.starts_with("http://localhost:")
-            || value.starts_with("http://127.0.0.1:")
-            || value.starts_with("http://[::1]:")
-    }) {
-        headers.push(header("Access-Control-Allow-Origin", &origin));
-        headers.push(header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization",
-        ));
-        headers.push(header("Vary", "Origin"));
-    }
-    let response = Response::new(StatusCode(200), headers, reader, None, None);
-    let _ = request.respond(response);
 }
 
 pub(super) fn respond(request: Request, status: u16, content_type: &str, body: String) {
@@ -109,8 +20,7 @@ pub(super) fn respond(request: Request, status: u16, content_type: &str, body: S
         .with_header(header("Content-Type", content_type))
         .with_header(header("Cache-Control", "no-store"));
     if let Some(origin) = origin.filter(|value| {
-        value.starts_with("chrome-extension://")
-            || value.starts_with("http://localhost:")
+        value.starts_with("http://localhost:")
             || value.starts_with("http://127.0.0.1:")
             || value.starts_with("http://[::1]:")
     }) {
@@ -231,8 +141,7 @@ pub(super) fn request_security_error(
         let origin = origin.trim().trim_end_matches('/');
         let valid_origin = origin == format!("http://localhost:{port}")
             || origin == format!("http://127.0.0.1:{port}")
-            || origin == format!("http://[::1]:{port}")
-            || origin.starts_with("chrome-extension://");
+            || origin == format!("http://[::1]:{port}");
         if !valid_origin {
             return Some((403, "request Origin is not allowed"));
         }
@@ -242,22 +151,11 @@ pub(super) fn request_security_error(
         return None;
     }
     let path = request.url().split('?').next().unwrap_or("/");
-    let is_public_get = request.method() == &Method::Get
-        && (path == "/api/health" || path == "/" || assets::is_public_asset_path(path));
+    let is_public_get = request.method() == &Method::Get && path == "/api/health";
     if !is_public_get {
         let authorization = header_value("Authorization").unwrap_or("");
         let supplied = authorization.strip_prefix("Bearer ").unwrap_or("");
-        let query_tok = if request.method() == &Method::Get && path == "/api/answer/stream" {
-            query_parameter(request.url(), "token")
-        } else {
-            None
-        };
-        let authorized = constant_time_eq(supplied, token)
-            || query_tok
-                .as_deref()
-                .map(|t| constant_time_eq(t, token))
-                .unwrap_or(false);
-        if !authorized {
+        if !constant_time_eq(supplied, token) {
             return Some((401, "missing or invalid API token"));
         }
     }
@@ -320,18 +218,6 @@ pub(super) fn query_parameter(url: &str, name: &str) -> Option<String> {
         .find_map(|(key, value)| {
             (decode_query_component(key) == name).then(|| decode_query_component(value))
         })
-}
-
-pub(super) fn encode_query(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 pub(super) fn run_cli(args: &[&str]) -> std::io::Result<std::process::Output> {

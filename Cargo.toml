@@ -1,8 +1,8 @@
 [package]
 name = "dsearch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
-description = "Local-first Rust knowledge engine with indexing, hybrid search, OCR and a local API"
+description = "Local-first Rust file, document, handwritten-note, and multimodal search engine with OCR, embeddings, and a headless local API"
 license = "AGPL-3.0-only"
 
 [[bin]]

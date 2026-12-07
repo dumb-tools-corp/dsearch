@@ -1,7 +1,7 @@
 use crate::error::Result;
 use rusqlite::Connection;
 
-pub(super) const SCHEMA_VERSION: i32 = 7;
+pub(super) const SCHEMA_VERSION: i32 = 8;
 
 pub(super) fn init_schema(conn: &Connection) -> Result<()> {
     let ver: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -93,5 +93,27 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_model_jobs_status ON model_jobs(status, updated_at);",
     )?;
+    // One-time v7 -> v8 upgrade: invalidate cached empty entries for newly supported
+    // document & handwritten-note formats so the next sync extracts, OCRs, and embeds them.
+    if ver > 0 && ver < 8 {
+        let exts = [
+            "%.epub", "%.docx", "%.pptx", "%.xlsx", "%.odt", "%.ods", "%.odp", "%.odg", "%.odf",
+            "%.scrvn", "%.xopp", "%.rnote", "%.svgz",
+        ];
+        for pat in exts {
+            let _ = conn.execute(
+                "UPDATE files SET mtime = 0 WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+            let _ = conn.execute(
+                "DELETE FROM content_hashes WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+            let _ = conn.execute(
+                "DELETE FROM model_jobs WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+        }
+    }
     Ok(())
 }

@@ -1,6 +1,6 @@
 # dsearch configuration
 
-dsearch uses one validated TOML configuration for its CLI, daemon, local HTTP service, web frontend and integrations.
+dsearch uses one validated TOML configuration for its CLI, daemon, headless local HTTP service, and launcher integrations.
 
 The default file is `~/.config/dsearch/config.toml`. Override the location with `DSEARCH_CONFIG`, or set `XDG_CONFIG_HOME` to change the parent configuration directory. If the file does not exist, dsearch uses built-in defaults. It does not write a configuration file automatically.
 
@@ -34,6 +34,21 @@ enabled = true
 ocr_scanned_pages = true
 page_limit = 500
 
+[indexing.notes]
+enabled = true
+ocr_pages = true
+page_limit = 200
+binary = "scrvn2write"
+extensions = ["scrvn", "xopp", "rnote", "svgz"]
+
+[indexing.documents]
+enabled = true
+epub = true
+docx = true
+pptx = true
+xlsx = true
+odf = true
+
 [indexing.images]
 enabled = true
 ocr = true
@@ -52,22 +67,6 @@ ocr_formula = "texo-distill-f16.gguf"
 [resources]
 max_inference_threads = 2
 
-[answer]
-provider = "ollama"
-endpoint = "http://127.0.0.1:11434"
-model = "qwen3.5:2b-q4_K_M"
-retrieval_limit = 8
-candidate_limit = 16
-max_query_variants = 6
-min_query_chars = 3
-context_chars_per_passage = 1600
-context_window = 4096
-max_output_tokens = 180
-temperature = 0.0
-top_p = 0.7
-repeat_penalty = 1.08
-timeout_seconds = 60
-
 [watch]
 debounce_ms = 350
 reconcile_interval_seconds = 60
@@ -81,15 +80,15 @@ Paths support normal TOML strings. Use absolute paths or paths relative to the h
 - `paths.roots`: directories scanned by one-shot sync and the daemon.
 - `paths.state_dir` and `paths.models_dir`: index/cache (default `~/.local/state/dsearch`, or `$XDG_STATE_HOME/dsearch`) and model storage (default `~/.local/share/dsearch/models`, or `$XDG_DATA_HOME/dsearch/models`).
 - `search.*`: result count, hidden files, scan depth, scan cap and excluded directory names/extensions.
-- `indexing.pdf.*`: PDF page indexing, scanned-page OCR and page limits.
+- `indexing.pdf.*`: PDF page indexing, scanned-page OCR and page limits (requires Poppler `pdfinfo`/`pdftotext`/`pdftoppm`).
+- `indexing.notes.*`: handwritten/canvas notebook indexing and OCR (`.scrvn`, `.xopp`, `.rnote`, `.svgz`) via `scrvn2write` (must be installed when `enabled = true`).
+- `indexing.documents.*`: ZIP/XML document text & thumbnail extraction toggles for `epub`, `docx`, `pptx`, `xlsx`, and `odf` (`.odt`/`.ods`/`.odp`/`.odg`/`.odf`).
 - `indexing.images.*`: standalone image indexing, printed OCR, optional captioning, size/dimension thresholds, batch size and skipped directories.
 - `indexing.embeddings_enabled`: whether semantic text and visual embeddings are maintained and used by default search.
 - `models.*` and `resources.*`: OCR model paths and CPU inference budget.
-- `answer.*`: Ollama endpoint/model, retrieval count, context and generation limits.
 - `watch.*`: filesystem event debounce, reconciliation and polling intervals.
-- `frontend.*`: local service bind address and automatic frontend service startup.
-- `web.*`: article capture, qualification, page versioning and domain/URL rules.
-- `conversations.*`: conversation indexing and browser conversation capture.
+- `frontend.*`: local loopback HTTP API bind address (`127.0.0.1:17891`).
+- `web.*` and `conversations.*`: storage settings for external plain-text/knowledge ingestion tools.
 - `calendar.*`: calendar globs and default event duration.
 
 dsearch does not claim to extract every arbitrary embedded image object from otherwise text-based PDFs. The PDF image setting controls OCR of scanned/image-only pages. Embedded-object extraction would be a separate feature.
@@ -99,9 +98,8 @@ dsearch does not claim to extract every arbitrary embedded image object from oth
 Edit TOML directly, or use the validated setter for common options:
 
 ~~~sh
-dsearch config set answer.model qwen3.5:2b-q4_K_M
-dsearch config set answer.retrieval_limit 8
 dsearch config set indexing.pdf.ocr_scanned_pages true
+dsearch config set indexing.notes.enabled true
 dsearch config set indexing.images.enabled true
 dsearch config set indexing.embeddings_enabled true
 dsearch config set paths.roots '["/home/me/Documents", "/home/me/Notes"]'
@@ -113,10 +111,9 @@ Legacy environment overrides remain supported for state/model directories, seman
 
 ## Client and launcher integration
 
-All clients should use dsearch's own configuration rather than duplicating model names, RAG limits, search limits or indexing environment variables. For example:
+All clients should use dsearch's own configuration rather than duplicating search limits or indexing environment variables. For example:
 
 - `dsearch query QUESTION`
-- `dsearch answer QUESTION`
 - `dsearch index sync`
 - `dsearch index sync-images`
 
