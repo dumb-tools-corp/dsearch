@@ -17,6 +17,7 @@ const INDEXED_TABLES: &[&str] = &[
     "content_hashes",
     "pdf_pages",
     "pdf_pages_fts",
+    "pdf_pages_trigram",
     "embedding_vectors",
     "model_jobs",
 ];
@@ -128,6 +129,7 @@ impl SqliteIndexRepository {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM pdf_pages WHERE path=?1", params![path])?;
         tx.execute("DELETE FROM pdf_pages_fts WHERE path=?1", params![path])?;
+        tx.execute("DELETE FROM pdf_pages_trigram WHERE path=?1", params![path])?;
         for (page_no, body, preview) in pages {
             tx.execute(
                 "INSERT INTO pdf_pages(path,page_no,content_hash,body,preview_path) VALUES(?1,?2,?3,?4,?5)",
@@ -137,6 +139,12 @@ impl SqliteIndexRepository {
                 "INSERT INTO pdf_pages_fts(path,page_no,body) VALUES(?1,?2,?3)",
                 params![path, page_no, body],
             )?;
+            if !body.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO pdf_pages_trigram(path,page_no,body) VALUES(?1,?2,?3)",
+                    params![path, page_no, body],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())

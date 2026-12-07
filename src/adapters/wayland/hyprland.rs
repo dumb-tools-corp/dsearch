@@ -2,7 +2,6 @@ use crate::error::{DsearchError, Result};
 use crate::ports::desktop::DesktopEnvironment;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -64,60 +63,5 @@ impl DesktopEnvironment for HyprlandDesktop {
                 body,
             ])
             .status();
-    }
-
-    fn open_file_detached(&self, path: &Path) -> Result<()> {
-        Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-        Ok(())
-    }
-
-    fn open_default_calendar(&self, date: Option<&str>) -> Result<()> {
-        let handler = Command::new("xdg-mime")
-            .args(["query", "default", "text/calendar"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-
-        if handler.is_empty() || handler.contains("gnome-calendar") {
-            let mut cmd = Command::new("gnome-calendar");
-            if let Some(d) = date {
-                if !d.trim().is_empty() {
-                    cmd.args(["--date", d.trim()]);
-                }
-            }
-            if cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-
-        if !handler.is_empty() {
-            Command::new("gtk-launch")
-                .arg(&handler)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?;
-            return Ok(());
-        }
-
-        Err(DsearchError::ExternalTool(
-            "No default calendar application found (xdg-mime query default text/calendar is empty)"
-                .into(),
-        ))
     }
 }

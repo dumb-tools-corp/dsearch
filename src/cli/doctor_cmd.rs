@@ -1,6 +1,5 @@
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
 use crate::application::resources::is_pid_alive;
-use crate::cli::serve_cmd;
 use crate::config::AppConfig;
 use crate::error::Result;
 use clap::Args;
@@ -8,17 +7,14 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
 use walkdir::WalkDir;
 
 const RECOMMENDED_INOTIFY_WATCHES: u64 = 65_536;
 
 #[derive(Args, Debug, Default)]
 pub struct DoctorArgs {
-    /// Apply safe local fixes (create state/model dirs, init API token, write SmolVLM manifest, clean stale locks/jobs)
+    /// Apply safe local fixes (create state/model dirs, write SmolVLM manifest, clean stale locks/jobs)
     #[arg(long)]
     pub fix: bool,
 }
@@ -60,50 +56,6 @@ fn read_inotify_max_watches() -> Option<u64> {
         .trim()
         .parse::<u64>()
         .ok()
-}
-
-fn probe_local_api_health(bind_address: &str) -> (bool, String) {
-    let addr: SocketAddr = match bind_address.parse() {
-        Ok(addr) => addr,
-        Err(err) => return (false, format!("invalid bind address {bind_address}: {err}")),
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
-        Ok(s) => s,
-        Err(_) => {
-            return (
-                false,
-                format!(
-                    "local API not listening at http://{bind_address}; start `dsearch serve` for launcher/API connectivity"
-                ),
-            );
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let req =
-        format!("GET /api/health HTTP/1.1\r\nHost: {bind_address}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return (
-            false,
-            format!("connected to {bind_address} but failed sending health probe"),
-        );
-    }
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-    if response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200") {
-        (
-            true,
-            format!("reachable at http://{bind_address}/api/health"),
-        )
-    } else {
-        (
-            false,
-            format!(
-                "unexpected health response from http://{bind_address}: {}",
-                response.lines().next().unwrap_or("empty")
-            ),
-        )
-    }
 }
 
 fn check_and_fix_stale_pid(
@@ -228,9 +180,26 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         );
     }
 
-    // 3. Model files check (OCR, Texo, SmolVLM manifest, embeddings)
-    let det = cfg.models_dir.join("ppocr/det/inference.onnx");
-    let rec = cfg.models_dir.join("ppocr/rec/inference.onnx");
+    // 3. Model files check (OCR, Handwriting OCR, Texo, SmolVLM manifest, embeddings)
+    let printed_base = {
+        let p = Path::new(&cfg.settings.models.ocr_printed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cfg.models_dir.join(p)
+        }
+    };
+    let hw_base = {
+        let p = Path::new(&cfg.settings.models.ocr_handwriting);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cfg.models_dir.join(p)
+        }
+    };
+    let det = printed_base.join("det/inference.onnx");
+    let rec = printed_base.join("rec/inference.onnx");
+    let hw_rec = hw_base.join("rec/inference.onnx");
     let texo = cfg.models_dir.join("texo-distill-f16.gguf");
     let smolvlm_manifest = cfg.models_dir.join("argus/smolvlm-256m-instruct.toml");
 
@@ -260,6 +229,18 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         "model:ppocr-recognizer",
         rec.is_file(),
         rec.display().to_string(),
+    );
+    check(
+        "model:ppocr-handwriting",
+        hw_rec.is_file() || !cfg.settings.indexing.notes.enabled,
+        if hw_rec.is_file() {
+            format!("{} (PP-OCRv5 mobile handwriting OCR)", hw_rec.display())
+        } else {
+            format!(
+                "missing {} (falling back to printed PP-OCR; run scripts/install-models.sh to install)",
+                hw_rec.display()
+            )
+        },
     );
     check("model:texo", texo.is_file(), texo.display().to_string());
     let smolvlm_ok = smolvlm_manifest.is_file() || !cfg.settings.indexing.images.captions;
@@ -307,53 +288,7 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         );
     }
 
-    // 4. Local API connectivity (API token + headless server probe)
-    let token_path = cfg.state_dir.join("dsearch-api-token");
-    if args.fix && !token_path.is_file() {
-        if serve_cmd::ensure_api_token(cfg).is_ok() {
-            fixes_applied.push(format!(
-                "initialised local API token at {}",
-                token_path.display()
-            ));
-        }
-    }
-    let token_valid = fs::read_to_string(&token_path)
-        .ok()
-        .map(|raw| {
-            let trimmed = raw.trim();
-            trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-        .unwrap_or(false);
-    #[cfg(unix)]
-    if args.fix && token_valid {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(&token_path) {
-            if (meta.permissions().mode() & 0o777) != 0o600
-                && fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).is_ok()
-            {
-                fixes_applied.push(format!(
-                    "tightened permissions on {} to 0600",
-                    token_path.display()
-                ));
-            }
-        }
-    }
-    check(
-        "api:token",
-        token_valid,
-        if token_valid {
-            format!("valid local API token at {}", token_path.display())
-        } else {
-            format!(
-                "missing or invalid API token at {}; run `dsearch doctor --fix`",
-                token_path.display()
-            )
-        },
-    );
-    let (api_ok, api_detail) = probe_local_api_health(&cfg.settings.frontend.bind_address);
-    check("api:local-server", api_ok, api_detail);
-
-    // 5. Stale lock files
+    // 4. Stale lock files
     let (img_lock_ok, img_lock_detail) = check_and_fix_stale_pid(
         &cfg.img_lock_path,
         "image-sync",
@@ -490,9 +425,6 @@ mod tests {
             daemon_state_path: state.join("daemon-state.json"),
             models_dir: models.clone(),
             search_roots: Vec::new(),
-            ics_globs: Vec::new(),
-            evolution_db_globs: Vec::new(),
-            default_event_duration_mins: 60,
             embeddings_enabled: false,
             inference_threads: 2,
             image_batch_size: 2,
@@ -501,16 +433,12 @@ mod tests {
         };
 
         let report = build_report(&DoctorArgs { fix: true }, &cfg).unwrap();
-        assert!(state.join("dsearch-api-token").is_file());
         assert!(models.join("argus/smolvlm-256m-instruct.toml").is_file());
         assert!(!state.join("image-sync.pid").exists());
         let fixes = report["fixes_applied"].as_array().unwrap();
-        assert!(fixes.len() >= 3);
+        assert!(fixes.len() >= 2);
         let checks = report["checks"].as_array().unwrap();
         assert!(checks.iter().any(|c| c["name"] == "system:inotify-watches"));
-        assert!(checks
-            .iter()
-            .any(|c| c["name"] == "api:token" && c["ok"] == true));
         let _ = fs::remove_dir_all(root);
     }
 }

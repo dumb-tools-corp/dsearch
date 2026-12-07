@@ -1,8 +1,8 @@
 [package]
 name = "dsearch"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
-description = "Local-first Rust file, document, handwritten-note, and multimodal search engine with OCR, embeddings, and a headless local API"
+description = "Local-first Rust file, document, handwritten-note, and multimodal search engine with OCR and embeddings"
 license = "AGPL-3.0-only"
 
 [[bin]]
@@ -12,18 +12,14 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", features = ["clock"] }
 blake3 = "1.5"
-chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
-clap_complete = "4.5"
 ctrlc = "3.4"
-glob = "0.3"
 libc = "0.2"
 quick-xml = "0.37"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tiny_http = "0.12"
 url = "2"
 toml = "0.8"
 walkdir = "2.5"

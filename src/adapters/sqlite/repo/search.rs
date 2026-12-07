@@ -5,82 +5,16 @@ use crate::adapters::fs::text_extract::{
 use crate::domain::document::{is_image_extension, SearchHit};
 use crate::domain::search::ranker::{
     apply_phrase_bonus, best_pdf_page, collapse_whitespace, compute_lexical_breakdown,
-    inspect_passage_and_phrase, locate_match_line, round2, round3, score_filename_match,
-    similarity_ratio, ScoreBreakdown,
+    fuzzy_token_similarity, fuzzy_token_threshold, inspect_passage_and_phrase, locate_match_line,
+    round2, round3, score_filename_match, similarity_ratio, ScoreBreakdown,
 };
-use crate::domain::search::tokenizer::tokenize_content;
+use crate::domain::search::tokenizer::{extract_raw_tokens, tokenize_content};
 use crate::error::Result;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct FilePreviewRecord {
-    pub path: String,
-    pub title: String,
-    pub mtime: i64,
-    pub size: u64,
-    pub is_dir: bool,
-    pub excerpt: String,
-    pub ocr_text: String,
-    pub caption_text: String,
-}
-
 impl SqliteIndexRepository {
-    pub fn load_file_preview(&self, path: &str) -> Result<Option<FilePreviewRecord>> {
-        let conn = self.connect()?;
-        let row: Option<(String, i64, i64, i64, String, String, String, String)> = conn
-            .query_row(
-                "SELECT f.path, f.mtime, f.size, f.is_dir,
-                        COALESCE(files_fts.title, ''),
-                        COALESCE(substr(files_fts.body, 1, 6000), ''),
-                        COALESCE(ic.ocr_text, ''),
-                        COALESCE(ic.caption_text, '')
-                 FROM files f
-                 LEFT JOIN files_fts ON files_fts.path = f.path
-                 LEFT JOIN image_cache ic ON ic.path = f.path
-                 WHERE f.path = ?1",
-                params![path],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(row.map(
-            |(p, mtime, size, is_dir, title, body, ocr_text, caption_text)| {
-                let fallback_title = Path::new(&p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&p)
-                    .to_string();
-                FilePreviewRecord {
-                    path: p,
-                    title: if title.is_empty() {
-                        fallback_title
-                    } else {
-                        title
-                    },
-                    mtime,
-                    size: size.max(0) as u64,
-                    is_dir: is_dir != 0,
-                    excerpt: body,
-                    ocr_text,
-                    caption_text,
-                }
-            },
-        ))
-    }
-
     pub(super) fn list_recent_files_impl(&self, limit: usize) -> Result<Vec<SearchHit>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -159,7 +93,7 @@ impl SqliteIndexRepository {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT ev.path, ev.dimensions, ev.vector, f.is_dir, f.mtime, f.size,
-                    COALESCE(snippet(files_fts, 2, '', '', '…', 16), '')
+                    COALESCE(substr(files_fts.body, 1, 320), '')
              FROM embedding_vectors ev
              JOIN files f ON f.path = ev.path
              LEFT JOIN files_fts ON files_fts.path = ev.path
@@ -210,6 +144,14 @@ impl SqliteIndexRepository {
                 .to_string();
             let is_image = !is_dir && is_image_extension(Path::new(&path));
             let sim_f64 = f64::from(similarity);
+            let snippet = {
+                let clean = collapse_whitespace(&snippet);
+                let mut out: String = clean.chars().take(160).collect();
+                if clean.chars().count() > 160 {
+                    out.push('…');
+                }
+                out
+            };
             scored.push(SearchHit {
                 path,
                 name,
@@ -275,11 +217,13 @@ impl SqliteIndexRepository {
         let (cos_scores, mut matched_slots) =
             score_sparse_postings(&conn, &raw_weights, &term_slots)?;
         let fts_hits = search_fts_bm25(&conn, &unique_toks, limit, &mut matched_slots);
+        let trigram_hits = search_trigram_pages(&conn, &unique_toks, limit, &mut matched_slots);
 
         let total_slots = unique_toks.len().max(1) as f64;
         let mut candidates: HashSet<String> = HashSet::new();
         candidates.extend(cos_scores.keys().cloned());
         candidates.extend(fts_hits.keys().cloned());
+        candidates.extend(trigram_hits.keys().cloned());
         if mode != "content" {
             candidates.extend(fname_scores.keys().cloned());
         }
@@ -288,33 +232,49 @@ impl SqliteIndexRepository {
         for path in candidates {
             let cos_sim = *cos_scores.get(&path).unwrap_or(&0.0);
             let fts_data = fts_hits.get(&path);
+            let trigram_data = trigram_hits.get(&path);
             let f_bonus = if mode == "content" {
                 0.0
             } else {
                 *fname_scores.get(&path).unwrap_or(&0.0)
             };
 
-            if cos_sim < 0.04 && fts_data.is_none() && f_bonus <= 0.0 {
+            if cos_sim < 0.04 && fts_data.is_none() && trigram_data.is_none() && f_bonus <= 0.0 {
                 continue;
             }
 
             let mut n_matched = matched_slots.get(&path).map(|s| s.len()).unwrap_or(0);
-            if n_matched == 0 && (fts_data.is_some() || f_bonus > 0.0) {
+            if n_matched == 0 && (fts_data.is_some() || trigram_data.is_some() || f_bonus > 0.0) {
                 n_matched = 1;
             }
 
             let coverage = (n_matched as f64 / total_slots).min(1.0);
-            let bm25_raw = fts_data.map(|(b, _, _)| *b).unwrap_or(0.0);
-            let fts_is_and = fts_data.map(|(_, _, a)| *a).unwrap_or(false);
-            let breakdown = compute_lexical_breakdown(
+            let (bm25_raw, fts_matched, fts_is_and, used_trigram_only) =
+                if let Some((b, _, a)) = fts_data {
+                    (*b, true, *a, false)
+                } else if let Some((t_score, _)) = trigram_data {
+                    (*t_score, true, false, true)
+                } else {
+                    (0.0, false, false, false)
+                };
+            let mut breakdown = compute_lexical_breakdown(
                 cos_sim,
                 bm25_raw,
-                fts_data.is_some(),
+                fts_matched,
                 fts_is_and,
                 total_slots,
                 coverage,
                 f_bonus,
             );
+            if used_trigram_only {
+                for ch in &mut breakdown.channels {
+                    if ch == "bm25" {
+                        *ch = "trigram".into();
+                    }
+                }
+            } else if trigram_data.is_some() && !breakdown.channels.iter().any(|c| c == "trigram") {
+                breakdown.channels.push("trigram".into());
+            }
             let (is_dir, mtime, size) = file_meta.get(&path).copied().unwrap_or((false, 0, 0));
             let is_img = !is_dir && is_image_extension(Path::new(&path));
             let name = Path::new(&path)
@@ -327,7 +287,7 @@ impl SqliteIndexRepository {
                 "dir"
             } else if is_img {
                 "image"
-            } else if cos_sim >= 0.04 || fts_data.is_some() {
+            } else if cos_sim >= 0.04 || fts_data.is_some() || trigram_data.is_some() {
                 "doc"
             } else {
                 "file"
@@ -342,7 +302,10 @@ impl SqliteIndexRepository {
                 fts: breakdown.bm25_raw,
                 coverage: breakdown.coverage,
                 phrase: false,
-                snippet: fts_data.map(|(_, s, _)| s.clone()).unwrap_or_default(),
+                snippet: fts_data
+                    .map(|(_, s, _)| s.clone())
+                    .or_else(|| trigram_data.map(|(_, s)| s.clone()))
+                    .unwrap_or_default(),
                 is_dir,
                 page: None,
                 line: None,
@@ -648,6 +611,108 @@ fn search_fts_bm25(
     fts_hits
 }
 
+/// Typo-tolerant trigram search over OCR'd PDF and handwritten note pages
+/// (`pdf_pages_trigram`). Finds words with OCR character slips (e.g. `"Entopy"`
+/// for `"entropy"`, `"polor"` for `"polar"`, `"Integrelk"` for `"integral"`)
+/// without requiring any extra RAM.
+fn search_trigram_pages(
+    conn: &Connection,
+    unique_toks: &[String],
+    limit: usize,
+    matched_slots: &mut HashMap<String, HashSet<String>>,
+) -> HashMap<String, (f64, String)> {
+    let mut best_per_path_tok: HashMap<String, HashMap<String, (f64, String)>> = HashMap::new();
+    let max_rows = (limit * 6).clamp(30, 120) as i64;
+
+    for tok in unique_toks.iter().take(8) {
+        let chars: Vec<char> = tok.chars().collect();
+        if chars.len() < 4 {
+            continue;
+        }
+        let mut seen_grams = HashSet::new();
+        let mut grams: Vec<String> = Vec::new();
+        for win in chars.windows(3) {
+            if win.iter().all(|c| c.is_alphanumeric()) {
+                let g: String = win.iter().collect();
+                if seen_grams.insert(g.clone()) {
+                    grams.push(format!("\"{g}\""));
+                    if grams.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if grams.is_empty() {
+            continue;
+        }
+        let fts_q = grams.join(" OR ");
+        let thresh = fuzzy_token_threshold(tok);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT path, body
+             FROM pdf_pages_trigram
+             WHERE pdf_pages_trigram MATCH ?1
+             ORDER BY bm25(pdf_pages_trigram)
+             LIMIT ?2",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map(params![fts_q, max_rows], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) else {
+            continue;
+        };
+        for row in rows.flatten() {
+            let (path, body) = row;
+            let mut best_sim = 0.0_f64;
+            let mut best_line = String::new();
+            for line in body.lines() {
+                let clean = collapse_whitespace(line);
+                if clean.chars().count() < 4 {
+                    continue;
+                }
+                let line_sim = extract_raw_tokens(&clean)
+                    .iter()
+                    .map(|w| fuzzy_token_similarity(tok, w))
+                    .fold(0.0_f64, f64::max);
+                if line_sim > best_sim {
+                    best_sim = line_sim;
+                    best_line = clean.chars().take(120).collect();
+                }
+            }
+            if best_sim >= thresh {
+                matched_slots
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(tok.clone());
+                let tok_map = best_per_path_tok.entry(path).or_default();
+                let should_update = tok_map
+                    .get(tok)
+                    .map(|(prev, _)| best_sim > *prev)
+                    .unwrap_or(true);
+                if should_update {
+                    tok_map.insert(tok.clone(), (best_sim, best_line));
+                }
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (path, tok_map) in best_per_path_tok {
+        let mut total_score = 0.0_f64;
+        let mut snippet = String::new();
+        for (sim, line) in tok_map.into_values() {
+            total_score += sim * 3.5;
+            if snippet.is_empty() && !line.is_empty() {
+                snippet = line;
+            }
+        }
+        if total_score > 0.0 {
+            out.insert(path, (total_score, snippet));
+        }
+    }
+    out
+}
+
 fn enrich_search_hits(
     conn: &Connection,
     scored: &mut [SearchHit],
@@ -707,5 +772,76 @@ fn enrich_search_hits(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::document::FileEntry;
+    use crate::ports::repository::IndexRepository;
+    use std::path::PathBuf;
+
+    #[test]
+    fn trigram_search_matches_messy_handwriting_ocr_typos() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsearch-trigram-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let repo = SqliteIndexRepository::open(&db).unwrap();
+
+        let note_path = dir.join("lecture_notes.scrvn");
+        let note_str = note_path.to_string_lossy().to_string();
+        let body = "Thermodynamics: Entopy increases in isolated systems.\nDouble Integrelk in polor coordinates.";
+        let entry = FileEntry {
+            path: PathBuf::from(&note_str),
+            is_dir: false,
+            mtime: 100,
+            size: 1024,
+            dev: 1,
+            ino: 42,
+        };
+        repo.upsert_document(&entry, "lecture_notes.scrvn", body, true, &[])
+            .unwrap();
+        repo.replace_pdf_pages(
+            &note_str,
+            &[
+                (
+                    1,
+                    "Thermodynamics: Entopy increases in isolated systems.".into(),
+                    String::new(),
+                ),
+                (
+                    2,
+                    "Double Integrelk in polor coordinates.".into(),
+                    String::new(),
+                ),
+            ],
+            "hash-1",
+        )
+        .unwrap();
+        repo.rebuild_sparse_index_if_needed(true).unwrap();
+
+        let hits = repo.search("entropy", 10, "content").unwrap();
+        assert_eq!(hits.len(), 1, "expected trigram match for 'Entopy'");
+        assert_eq!(hits[0].path, note_str);
+        assert_eq!(hits[0].page, Some(1));
+        assert!(
+            hits[0]
+                .explain
+                .as_ref()
+                .map(|e| e.channels.iter().any(|c| c == "trigram"))
+                .unwrap_or(false),
+            "expected trigram channel in breakdown: {:?}",
+            hits[0].explain
+        );
+
+        let hits2 = repo.search("polar integral", 10, "content").unwrap();
+        assert_eq!(hits2.len(), 1, "expected trigram match for 'polor Integrelk'");
+        assert_eq!(hits2[0].page, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

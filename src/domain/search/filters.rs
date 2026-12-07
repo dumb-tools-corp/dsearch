@@ -22,7 +22,6 @@ pub struct ParsedQuery {
     pub text: String,
     pub types: Vec<String>,
     pub sources: Vec<String>,
-    pub in_calendar: bool,
     pub after_raw: Option<String>,
     pub after_timestamp: Option<i64>,
     pub after_date_prefix: Option<String>,
@@ -41,9 +40,6 @@ impl ParsedQuery {
             if let Some(val) = lower.strip_prefix("type:") {
                 for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let clean = part.trim_start_matches('.').to_string();
-                    if clean == "calendar" || clean == "cal" || clean == "event" {
-                        parsed.in_calendar = true;
-                    }
                     if !parsed.types.contains(&clean) {
                         parsed.types.push(clean);
                     }
@@ -51,18 +47,12 @@ impl ParsedQuery {
             } else if let Some(val) = lower.strip_prefix("source:") {
                 for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let clean = part.to_string();
-                    if clean == "calendar" || clean == "cal" {
-                        parsed.in_calendar = true;
-                    }
                     if !parsed.sources.contains(&clean) {
                         parsed.sources.push(clean);
                     }
                 }
             } else if let Some(val) = lower.strip_prefix("in:") {
                 match val.trim() {
-                    "calendar" | "cal" | "events" => {
-                        parsed.in_calendar = true;
-                    }
                     "web" | "pages" => {
                         if !parsed.sources.contains(&"web".to_string()) {
                             parsed.sources.push("web".to_string());
@@ -101,72 +91,28 @@ impl ParsedQuery {
     }
 
     pub fn has_filters(&self) -> bool {
-        !self.types.is_empty()
-            || !self.sources.is_empty()
-            || self.in_calendar
-            || self.after_timestamp.is_some()
-    }
-
-    pub fn wants_calendar(&self) -> bool {
-        self.in_calendar
-            || self
-                .types
-                .iter()
-                .any(|t| matches!(t.as_str(), "calendar" | "cal" | "event"))
-            || self
-                .sources
-                .iter()
-                .any(|s| matches!(s.as_str(), "calendar" | "cal"))
-    }
-
-    pub fn calendar_only(&self) -> bool {
-        if !self.wants_calendar() {
-            return false;
-        }
-        let non_cal_types = self
-            .types
-            .iter()
-            .any(|t| !matches!(t.as_str(), "calendar" | "cal" | "event"));
-        let non_cal_sources = self
-            .sources
-            .iter()
-            .any(|s| !matches!(s.as_str(), "calendar" | "cal"));
-        !non_cal_types && !non_cal_sources
+        !self.types.is_empty() || !self.sources.is_empty() || self.after_timestamp.is_some()
     }
 
     pub fn wants_files(&self) -> bool {
-        if self.calendar_only() {
-            return false;
-        }
         let type_allows = self.types.is_empty()
             || self.types.iter().any(|t| {
                 !matches!(
                     t.as_str(),
-                    "web"
-                        | "web_page"
-                        | "article"
-                        | "chat"
-                        | "conversation"
-                        | "answer"
-                        | "calendar"
-                        | "cal"
-                        | "event"
+                    "web" | "web_page" | "article" | "chat" | "conversation" | "answer"
                 )
             });
         let source_allows = self.sources.is_empty()
             || self.sources.iter().any(|s| {
                 !matches!(
                     s.as_str(),
-                    "web" | "web_page" | "chat" | "conversation" | "answer" | "calendar" | "cal"
+                    "web" | "web_page" | "chat" | "conversation" | "answer"
                 )
             });
         type_allows && source_allows
     }
 
     pub fn wants_knowledge(&self) -> bool {
-        if self.calendar_only() {
-            return false;
-        }
         let type_allows = self.types.is_empty()
             || self.types.iter().any(|t| {
                 matches!(
@@ -179,10 +125,7 @@ impl ParsedQuery {
                 matches!(
                     s.as_str(),
                     "web" | "web_page" | "chat" | "conversation" | "answer"
-                ) || !matches!(
-                    s.as_str(),
-                    "file" | "files" | "doc" | "image" | "dir" | "calendar" | "cal"
-                )
+                ) || !matches!(s.as_str(), "file" | "files" | "doc" | "image" | "dir")
             });
         type_allows && source_allows
     }
@@ -212,8 +155,7 @@ impl ParsedQuery {
                 "code" => CODE_EXTS.contains(&ext.as_str()),
                 "dir" | "folder" => source == "dir",
                 "file" => true,
-                "web" | "web_page" | "article" | "chat" | "conversation" | "answer"
-                | "calendar" | "cal" | "event" => false,
+                "web" | "web_page" | "article" | "chat" | "conversation" | "answer" => false,
                 other => ext == other,
             });
             if !matched {
@@ -228,9 +170,7 @@ impl ParsedQuery {
                 "doc" | "docs" => src_low == "doc",
                 "image" | "images" => src_low == "image",
                 "dir" | "dirs" => src_low == "dir",
-                "web" | "web_page" | "chat" | "conversation" | "answer" | "calendar" | "cal" => {
-                    false
-                }
+                "web" | "web_page" | "chat" | "conversation" | "answer" => false,
                 other => src_low == other || path_low.contains(other),
             });
             if !matched {
@@ -264,7 +204,7 @@ impl ParsedQuery {
                 "web" | "web_page" => kind_low == "web_page",
                 "chat" | "conversation" => matches!(kind_low.as_str(), "conversation" | "answer"),
                 "answer" => kind_low == "answer",
-                "file" | "files" | "doc" | "image" | "dir" | "calendar" | "cal" => false,
+                "file" | "files" | "doc" | "image" | "dir" => false,
                 other => kind_low == other || (!url_low.is_empty() && url_low.contains(other)),
             });
             if !matched {
@@ -272,23 +212,6 @@ impl ParsedQuery {
             }
         }
         true
-    }
-
-    pub fn matches_calendar_event(&self, title: &str, start_iso: &str) -> bool {
-        if let Some(prefix) = self.after_date_prefix.as_deref() {
-            let event_date = start_iso.get(..10).unwrap_or(start_iso);
-            if event_date < prefix {
-                return false;
-            }
-        }
-        let query_text = self.text.trim().to_ascii_lowercase();
-        if query_text.is_empty() {
-            return true;
-        }
-        let hay = format!("{title} {start_iso}").to_ascii_lowercase();
-        query_text
-            .split_whitespace()
-            .all(|token| hay.contains(token))
     }
 }
 
@@ -330,19 +253,6 @@ mod tests {
         assert_eq!(q.after_raw.as_deref(), Some("2026-03"));
         assert_eq!(q.after_date_prefix.as_deref(), Some("2026-03-01"));
         assert!(q.after_timestamp.is_some());
-        assert!(!q.in_calendar);
-    }
-
-    #[test]
-    fn in_calendar_routes_to_calendar_only() {
-        let q = ParsedQuery::parse("standup in:calendar after:2026-05");
-        assert_eq!(q.text, "standup");
-        assert!(q.in_calendar);
-        assert!(q.wants_calendar());
-        assert!(q.calendar_only());
-        assert!(!q.wants_files());
-        assert!(q.matches_calendar_event("Team Standup", "2026-05-12T09:30:00"));
-        assert!(!q.matches_calendar_event("Team Standup", "2026-04-28T09:30:00"));
     }
 
     #[test]

@@ -1,4 +1,3 @@
-pub mod calendar_service;
 pub mod ocr_service;
 pub mod query_service;
 pub mod resources;

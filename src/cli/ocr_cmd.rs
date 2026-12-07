@@ -42,7 +42,8 @@ pub fn run(args: OcrArgs, cfg: &AppConfig) -> Result<()> {
         cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
-    );
+    )
+    .with_handwriting_model_dir(cfg.settings.models.ocr_handwriting.clone().into());
     let service = OcrService::new(&ocr, &desktop);
     match args.action {
         OcrAction::Clip {

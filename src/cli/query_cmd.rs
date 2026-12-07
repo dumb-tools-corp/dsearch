@@ -1,6 +1,6 @@
 use crate::adapters::ml::embeddings::FastEmbedProvider;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
-use crate::application::query_service::{format_hit_plain, unified_search, QueryService};
+use crate::application::query_service::{format_hit_plain, QueryService};
 use crate::config::AppConfig;
 use crate::domain::search::filters::ParsedQuery;
 use crate::error::Result;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[derive(Args, Debug)]
 pub struct QueryArgs {
-    /// Search query string (supports inline filters: type:, source:, in:calendar, after:YYYY-MM)
+    /// Search query string (supports inline filters: type:, source:, after:YYYY-MM)
     pub query: Option<String>,
     /// Search visually similar images using a local image as the query.
     #[arg(long)]
@@ -46,17 +46,6 @@ pub fn run(args: QueryArgs, cfg: &AppConfig) -> Result<()> {
             ));
         }
         let parsed = ParsedQuery::parse(query);
-        if parsed.wants_calendar() {
-            let hits = unified_search(cfg, query, limit, semantic, args.explain)?;
-            if args.plain {
-                for hit in &hits {
-                    println!("{}", hit.to_plain_line(args.explain));
-                }
-            } else {
-                println!("{}", serde_json::to_string(&hits)?);
-            }
-            return Ok(());
-        }
         if !cfg.db_path.exists() {
             if !args.plain {
                 println!("[]");

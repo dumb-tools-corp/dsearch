@@ -15,9 +15,6 @@ pub struct AppConfig {
     pub daemon_state_path: PathBuf,
     pub models_dir: PathBuf,
     pub search_roots: Vec<PathBuf>,
-    pub ics_globs: Vec<String>,
-    pub evolution_db_globs: Vec<String>,
-    pub default_event_duration_mins: i64,
     pub embeddings_enabled: bool,
     pub inference_threads: usize,
     pub image_batch_size: usize,
@@ -33,9 +30,7 @@ pub struct DsearchSettings {
     pub indexing: IndexingConfig,
     pub models: ModelsConfig,
     pub resources: ResourceConfig,
-    pub calendar: CalendarConfig,
     pub watch: WatchConfig,
-    pub frontend: FrontendConfig,
     pub web: WebConfig,
     pub conversations: ConversationConfig,
 }
@@ -148,6 +143,7 @@ pub struct ImageIndexingConfig {
 pub struct ModelsConfig {
     pub inference_threads: usize,
     pub ocr_printed: String,
+    pub ocr_handwriting: String,
     pub ocr_formula: String,
 }
 
@@ -167,22 +163,6 @@ pub struct ResourceConfig {
     pub pause_on_battery: bool,
     /// Pause heavy ML tasks when 1-minute load average per CPU core exceeds this threshold (0.0 = disabled).
     pub max_cpu_load_per_core: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CalendarConfig {
-    pub default_event_duration_mins: i64,
-    pub ics_globs: Vec<String>,
-    pub evolution_db_globs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FrontendConfig {
-    pub bind_address: String,
-    pub auto_start: bool,
-    pub open_existing_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,24 +217,6 @@ fn default_roots(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn default_ics_globs(home: &Path) -> Vec<String> {
-    let h = home.to_string_lossy();
-    vec![
-        format!("{h}/.local/share/evolution/calendar/*/calendar.ics"),
-        format!("{h}/.calendars/**/*.ics"),
-        format!("{h}/.local/share/vdirsyncer/**/*.ics"),
-        format!("{h}/.local/share/khal/**/*.ics"),
-        format!("{h}/.config/quickshell/calendars/**/*.ics"),
-    ]
-}
-
-fn default_evolution_globs(home: &Path) -> Vec<String> {
-    vec![format!(
-        "{}/.cache/evolution/calendar/*/cache.db",
-        home.display()
-    )]
-}
-
 impl Default for DsearchSettings {
     fn default() -> Self {
         let home = env::var_os("HOME")
@@ -271,14 +233,8 @@ impl Default for DsearchSettings {
             models: ModelsConfig::default(),
             resources: ResourceConfig::default(),
             watch: WatchConfig::default(),
-            frontend: FrontendConfig::default(),
             web: WebConfig::default(),
             conversations: ConversationConfig::default(),
-            calendar: CalendarConfig {
-                default_event_duration_mins: 60,
-                ics_globs: default_ics_globs(&home),
-                evolution_db_globs: default_evolution_globs(&home),
-            },
         }
     }
 }
@@ -402,6 +358,7 @@ impl Default for ModelsConfig {
         Self {
             inference_threads: 2,
             ocr_printed: "ppocr".into(),
+            ocr_handwriting: "ppocr-handwriting".into(),
             ocr_formula: "texo-distill-f16.gguf".into(),
         }
     }
@@ -425,15 +382,6 @@ impl Default for WatchConfig {
             debounce_ms: 350,
             reconcile_interval_seconds: 60,
             poll_interval_ms: 150,
-        }
-    }
-}
-impl Default for FrontendConfig {
-    fn default() -> Self {
-        Self {
-            bind_address: "127.0.0.1:17891".into(),
-            auto_start: true,
-            open_existing_window: true,
         }
     }
 }
@@ -481,19 +429,6 @@ impl Default for ConversationConfig {
     }
 }
 
-impl Default for CalendarConfig {
-    fn default() -> Self {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Self {
-            default_event_duration_mins: 60,
-            ics_globs: default_ics_globs(&home),
-            evolution_db_globs: default_evolution_globs(&home),
-        }
-    }
-}
-
 impl AppConfig {
     pub fn load() -> std::result::Result<Self, String> {
         let home = env::var_os("HOME")
@@ -536,11 +471,6 @@ impl AppConfig {
         if let Ok(raw) = env::var("DSEARCH_IMAGE_BATCH_SIZE") {
             if let Ok(value) = raw.parse::<usize>() {
                 settings.indexing.images.batch_size = value;
-            }
-        }
-        if let Ok(raw) = env::var("DURATION") {
-            if let Ok(value) = raw.parse::<i64>() {
-                settings.calendar.default_event_duration_mins = value;
             }
         }
         if let Ok(raw) = env::var("DSEARCH_CAPTIONS") {
@@ -619,9 +549,6 @@ impl AppConfig {
         settings.web.minimum_text_length = settings.web.minimum_text_length.clamp(100, 100_000);
         settings.web.minimum_paragraphs = settings.web.minimum_paragraphs.clamp(1, 500);
         settings.web.max_page_size_mb = settings.web.max_page_size_mb.clamp(1, 100);
-        if !settings.frontend.bind_address.starts_with("127.0.0.1:") {
-            settings.frontend.bind_address = FrontendConfig::default().bind_address;
-        }
         settings.search.default_limit = settings.search.default_limit.clamp(1, 100);
         settings.search.scan_max_depth = settings.search.scan_max_depth.clamp(1, 32);
         settings.search.scan_max_results = settings.search.scan_max_results.clamp(1, 100_000);
@@ -654,9 +581,6 @@ impl AppConfig {
                     .map(|p| p.join("dsearch/models"))
             })
             .unwrap_or_else(|| home.join(".local/share/dsearch/models"));
-        let default_event_duration_mins = settings.calendar.default_event_duration_mins.max(1);
-        let ics_globs = settings.calendar.ics_globs.clone();
-        let evolution_db_globs = settings.calendar.evolution_db_globs.clone();
 
         Ok(Self {
             config_path,
@@ -668,10 +592,7 @@ impl AppConfig {
             daemon_state_path: state_dir.join("daemon-state.json"),
             models_dir,
             search_roots,
-            ics_globs,
-            evolution_db_globs,
             state_dir,
-            default_event_duration_mins,
             embeddings_enabled: settings.indexing.embeddings_enabled,
             inference_threads: settings.models.inference_threads,
             image_batch_size: settings.indexing.images.batch_size,

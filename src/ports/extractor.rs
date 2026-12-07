@@ -20,6 +20,10 @@ pub trait TextExtractor {
 pub trait OcrProvider {
     fn batch_ocr_text(&self, paths: &[String]) -> HashMap<String, String>;
     fn ocr_boxes(&self, image_path: &Path) -> Result<Vec<OcrBox>>;
+    /// OCR tuned for handwritten/canvas notes (defaults to `ocr_boxes`).
+    fn ocr_handwriting_boxes(&self, image_path: &Path) -> Result<Vec<OcrBox>> {
+        self.ocr_boxes(image_path)
+    }
     fn ocr_math_latex(&self, _image_path: &Path) -> Result<String> {
         Err(DsearchError::ExternalTool(
             "Mathematical OCR model is not configured".into(),

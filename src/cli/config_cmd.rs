@@ -112,22 +112,13 @@ fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<(
             settings.resources.max_cpu_load_per_core = number!(f64)
         }
         "models.ocr_printed" => settings.models.ocr_printed = value.to_string(),
+        "models.ocr_handwriting" => settings.models.ocr_handwriting = value.to_string(),
         "models.ocr_formula" => settings.models.ocr_formula = value.to_string(),
-        "calendar.ics_globs" => settings.calendar.ics_globs = parse_list(value)?,
-        "calendar.evolution_db_globs" => settings.calendar.evolution_db_globs = parse_list(value)?,
-        "calendar.default_event_duration_mins" => {
-            settings.calendar.default_event_duration_mins = number!(i64)
-        }
         "watch.debounce_ms" => settings.watch.debounce_ms = number!(u64),
         "watch.reconcile_interval_seconds" => {
             settings.watch.reconcile_interval_seconds = number!(u64)
         }
         "watch.poll_interval_ms" => settings.watch.poll_interval_ms = number!(u64),
-        "frontend.bind_address" => settings.frontend.bind_address = value.to_string(),
-        "frontend.auto_start" => settings.frontend.auto_start = parse_bool(value)?,
-        "frontend.open_existing_window" => {
-            settings.frontend.open_existing_window = parse_bool(value)?
-        }
         "web.enabled" => settings.web.enabled = parse_bool(value)?,
         "web.auto_index" => settings.web.auto_index = parse_bool(value)?,
         "web.minimum_text_length" => settings.web.minimum_text_length = number!(usize),

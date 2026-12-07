@@ -1289,7 +1289,7 @@ pub fn render_note_page_for_ocr_temp(path: &Path, page_no: i64, binary: &str) ->
         .arg(path)
         .args(["-p", &page_no.to_string(), "-o"])
         .arg(&tmp)
-        .args(["--scale-to", "1200", "--ocr"])
+        .args(["--scale-to", "1600", "--ocr"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

@@ -1,10 +1,11 @@
 # dsearch
 
-`dsearch` (v0.2.1) is a local-first file, document, handwritten-note, and multimodal search engine written in Rust. It indexes local directories, extracts text and thumbnails from Office/eBook archives and handwritten notebooks, runs local OCR and optional dense vector embeddings, and exposes a fast CLI and headless loopback HTTP API.
+`dsearch` (v0.2.2) is a local-first file, document, handwritten-note, and multimodal search engine written in Rust. It indexes local directories, extracts text and thumbnails from Office/eBook archives and handwritten notebooks, runs local OCR (printed + dedicated handwriting) and optional dense vector embeddings, and exposes a clean human-friendly terminal CLI (`dsearch search` / `dsearch find`) alongside a machine-readable JSON CLI (`dsearch query`) for launchers and scripts.
 
-`dsearch` is a standalone application with two entry points:
-- **CLI** for indexing, hybrid lexical/semantic search, OCR, calendar queries, diagnostics, and configuration.
-- **Headless local HTTP API** (`dsearch serve`) for desktop launchers (such as Quickshell) and external client tools.
+`dsearch` is a standalone CLI and background watcher:
+- **`dsearch search` (alias `dsearch find`)** for clean, human-readable terminal search with snippets, badges, and highlighting.
+- **`dsearch query`** for compact machine-readable JSON output for desktop launchers (such as Quickshell) and scripts.
+- **`dsearch daemon`** for real-time Linux `inotify` watching and resource-bounded incremental indexing.
 
 ## Capabilities
 
@@ -12,12 +13,11 @@
 | --- | --- |
 | File indexing | Watches and synchronizes configured directories via Linux `inotify` with incremental updates and BLAKE3 content hashing |
 | Document suite & eBooks | Resilient ZIP/XML extraction for `.epub` (including cover thumbnails and truncated-archive recovery), `.docx`, `.pptx`, `.xlsx`, and ODF (`.odt`, `.ods`, `.odp`, `.odg`, `.odf`) |
-| Handwritten & canvas notes | Integrates with `scrvn2write` to extract text, temporarily render high-contrast pages for OCR, store vectors, and provide page/embedded thumbnails for `.scrvn`, `.xopp`, `.rnote`, and `.svgz` |
-| PDF indexing | One-pass Poppler extraction, scanned-page OCR, per-page FTS5 search, and on-demand page thumbnails |
+| Handwritten & canvas notes | Integrates with `scrvn2write` to extract text, temporarily render clean ruling-free black-on-white `--ocr` pages, run lightweight `PP-OCRv5_mobile` handwriting OCR, store vectors, and provide page/embedded thumbnails for `.scrvn`, `.xopp`, `.rnote`, and `.svgz` |
+| PDF indexing | One-pass Poppler extraction, scanned-page OCR, per-page FTS5 + trigram search, and on-demand page thumbnails |
 | Image understanding | Local Rust PP-OCR printed text extraction, Texo formula OCR (LaTeX), optional captions, and CLIP visual embeddings |
-| Hybrid search | Combines filename matching, SQLite FTS5/BM25, sparse TF-IDF/math tokens, and optional MiniLM/CLIP dense vectors via reciprocal-rank fusion |
-| Query filters | Supports inline filters: `type:notes`, `type:ebook`, `type:office`, `type:slides`, `type:pdf`, `type:image`, `type:code`, `in:calendar`, `after:YYYY-MM` |
-| Headless HTTP API | Exposes loopback search, compact launcher projection, file previews, status, settings, and calendar endpoints |
+| Hybrid search | Combines filename matching, SQLite FTS5/BM25, typo-tolerant FTS5 `trigram` fuzzy matching, sparse TF-IDF/math tokens, and optional MiniLM/CLIP dense vectors via reciprocal-rank fusion |
+| Query filters | Supports inline filters: `type:notes`, `type:ebook`, `type:office`, `type:slides`, `type:pdf`, `type:image`, `type:code`, `after:YYYY-MM` |
 
 ## Quick start
 
@@ -51,14 +51,14 @@ Configure roots under `[paths].roots`, handwritten notes under `[indexing.notes]
 
 ~~~sh
 dsearch index sync
-dsearch query "type:notes double integral"
-dsearch query "type:ebook Kelsier"
-dsearch query "type:office Bernoulli"
-dsearch search "heat exchanger"
+dsearch search "type:notes double integral"
+dsearch find "type:docx literature review" -n 5
+dsearch search "type:ebook Kelsier"
+dsearch query "type:office Bernoulli" --limit 5
 dsearch doctor
 ~~~
 
-Use `dsearch search` for broad cross-source search (files, calendar, and saved knowledge). Use `dsearch query` for document, handwritten-note, and multimodal retrieval (`--explain` shows lexical & vector score breakdowns).
+Use `dsearch search` (or its alias `dsearch find`) for clean, human-readable terminal results (`--explain` shows score channels; `--plain` outputs tab-separated rows for `fzf`). Use `dsearch query` for compact machine-readable JSON output for scripts and launchers.
 
 ### OCR and semantic search
 
@@ -80,12 +80,11 @@ First use downloads model files into `~/.local/share/dsearch/models`; inference 
 | --- | --- |
 | `dsearch index sync` | Synchronize configured file roots, documents, PDFs, and handwritten notes |
 | `dsearch index embed` | Backfill MiniLM text and CLIP image vectors |
-| `dsearch search QUERY` | Unified search across files, calendar, and saved knowledge |
-| `dsearch query QUERY` | Hybrid lexical + semantic document and multimodal search |
+| `dsearch search QUERY` | Clean human-readable terminal search across files and saved knowledge (alias: `dsearch find`) |
+| `dsearch query QUERY` | Machine-readable JSON hybrid lexical + trigram + semantic search |
 | `dsearch query --image FILE` | Visual similarity search via CLIP |
 | `dsearch ocr file FILE` | Extract printed text (or `--math` LaTeX) from an image |
 | `dsearch daemon` | Run the Linux `inotify` watcher and incremental background indexer |
-| `dsearch serve` | Run the headless loopback HTTP API (`127.0.0.1:17891`) |
 | `dsearch status` | Show daemon health, queues, and resource pause state |
 | `dsearch doctor` | Inspect dependencies, models, SQLite integrity, and runtime health |
 | `dsearch config show` | Show effective configuration |

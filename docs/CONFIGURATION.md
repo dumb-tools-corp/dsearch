@@ -1,6 +1,6 @@
 # dsearch configuration
 
-dsearch uses one validated TOML configuration for its CLI, daemon, headless local HTTP service, and launcher integrations.
+dsearch uses one validated TOML configuration for its CLI, daemon, and launcher integrations.
 
 The default file is `~/.config/dsearch/config.toml`. Override the location with `DSEARCH_CONFIG`, or set `XDG_CONFIG_HOME` to change the parent configuration directory. If the file does not exist, dsearch uses built-in defaults. It does not write a configuration file automatically.
 
@@ -62,6 +62,7 @@ excluded_directories = ["assets", "icons", "themes", "thumbnails"]
 [models]
 inference_threads = 2
 ocr_printed = "ppocr"
+ocr_handwriting = "ppocr-handwriting"
 ocr_formula = "texo-distill-f16.gguf"
 
 [resources]
@@ -87,9 +88,7 @@ Paths support normal TOML strings. Use absolute paths or paths relative to the h
 - `indexing.embeddings_enabled`: whether semantic text and visual embeddings are maintained and used by default search.
 - `models.*` and `resources.*`: OCR model paths and CPU inference budget.
 - `watch.*`: filesystem event debounce, reconciliation and polling intervals.
-- `frontend.*`: local loopback HTTP API bind address (`127.0.0.1:17891`).
 - `web.*` and `conversations.*`: storage settings for external plain-text/knowledge ingestion tools.
-- `calendar.*`: calendar globs and default event duration.
 
 dsearch does not claim to extract every arbitrary embedded image object from otherwise text-based PDFs. The PDF image setting controls OCR of scanned/image-only pages. Embedded-object extraction would be a separate feature.
 

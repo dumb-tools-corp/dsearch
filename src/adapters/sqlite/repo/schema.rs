@@ -1,7 +1,7 @@
 use crate::error::Result;
 use rusqlite::Connection;
 
-pub(super) const SCHEMA_VERSION: i32 = 8;
+pub(super) const SCHEMA_VERSION: i32 = 9;
 
 pub(super) fn init_schema(conn: &Connection) -> Result<()> {
     let ver: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -68,6 +68,9 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
         CREATE VIRTUAL TABLE IF NOT EXISTS pdf_pages_fts USING fts5(
             path UNINDEXED, page_no UNINDEXED, body, tokenize='unicode61'
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS pdf_pages_trigram USING fts5(
+            path UNINDEXED, page_no UNINDEXED, body, tokenize='trigram'
+        );
         CREATE TABLE IF NOT EXISTS embedding_vectors (
             path TEXT NOT NULL, model_id TEXT NOT NULL, modality TEXT NOT NULL,
             dimensions INTEGER NOT NULL, vector BLOB NOT NULL,
@@ -101,6 +104,30 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
             "%.scrvn", "%.xopp", "%.rnote", "%.svgz",
         ];
         for pat in exts {
+            let _ = conn.execute(
+                "UPDATE files SET mtime = 0 WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+            let _ = conn.execute(
+                "DELETE FROM content_hashes WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+            let _ = conn.execute(
+                "DELETE FROM model_jobs WHERE lower(path) LIKE ?1",
+                [pat],
+            );
+        }
+    }
+    // One-time v8 -> v9 upgrade: backfill the trigram index for typo-tolerant
+    // page search and invalidate handwritten note entries so they re-OCR with
+    // the clean `--ocr` render pipeline and dedicated handwriting recognizer.
+    if ver > 0 && ver < 9 {
+        let _ = conn.execute_batch(
+            "DELETE FROM pdf_pages_trigram;
+             INSERT INTO pdf_pages_trigram(path, page_no, body)
+             SELECT path, page_no, body FROM pdf_pages WHERE LENGTH(TRIM(body)) > 0;",
+        );
+        for pat in ["%.scrvn", "%.xopp", "%.rnote", "%.svgz"] {
             let _ = conn.execute(
                 "UPDATE files SET mtime = 0 WHERE lower(path) LIKE ?1",
                 [pat],

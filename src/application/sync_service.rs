@@ -406,7 +406,12 @@ impl<'a> SyncService<'a> {
                         };
                         if let Some(target_img) = ocr_target.as_deref() {
                             let _permit = self.throttle.acquire();
-                            match self.ocr.ocr_boxes(target_img) {
+                            let ocr_res = if is_note {
+                                self.ocr.ocr_handwriting_boxes(target_img)
+                            } else {
+                                self.ocr.ocr_boxes(target_img)
+                            };
+                            match ocr_res {
                                 Ok(boxes) => {
                                     let ocr_joined = boxes
                                         .into_iter()
@@ -1044,9 +1049,6 @@ mod integration_tests {
             daemon_state_path: state.join("daemon-state.json"),
             models_dir: root.join("models"),
             search_roots: vec![root.clone()],
-            ics_globs: Vec::new(),
-            evolution_db_globs: Vec::new(),
-            default_event_duration_mins: 60,
             embeddings_enabled: true,
             inference_threads: 2,
             image_batch_size: 2,

@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 pub struct RustOcrProvider {
     models_dir: PathBuf,
     printed_model_dir: PathBuf,
+    handwriting_model_dir: PathBuf,
     formula_model_file: PathBuf,
     inference_threads: usize,
     printed: IdleSlot<Arc<OcrEngine>>,
+    handwriting: IdleSlot<Arc<OcrEngine>>,
     formula: IdleSlot<Arc<texo_ocr::Ocr>>,
     #[cfg(feature = "image-captioning")]
     captioner: IdleSlot<SmolVlm>,
@@ -62,9 +64,11 @@ impl RustOcrProvider {
         Self {
             models_dir,
             printed_model_dir,
+            handwriting_model_dir: PathBuf::from("ppocr-handwriting"),
             formula_model_file,
             inference_threads,
             printed: IdleSlot::new(idle_timeout),
+            handwriting: IdleSlot::new(idle_timeout),
             formula: IdleSlot::new(idle_timeout),
             #[cfg(feature = "image-captioning")]
             captioner: IdleSlot::new(idle_timeout),
@@ -73,9 +77,17 @@ impl RustOcrProvider {
         }
     }
 
+    pub fn with_handwriting_model_dir(mut self, dir: PathBuf) -> Self {
+        self.handwriting_model_dir = dir;
+        self
+    }
+
     pub fn unload_idle_at(&self, now: Instant) -> usize {
         let mut unloaded = 0;
         if self.printed.unload_if_idle(now) {
+            unloaded += 1;
+        }
+        if self.handwriting.unload_if_idle(now) {
             unloaded += 1;
         }
         if self.formula.unload_if_idle(now) {
@@ -93,26 +105,27 @@ impl RustOcrProvider {
         #[cfg(feature = "image-captioning")]
         {
             usize::from(self.printed.force_unload())
+                + usize::from(self.handwriting.force_unload())
                 + usize::from(self.formula.force_unload())
                 + usize::from(self.captioner.force_unload())
         }
         #[cfg(not(feature = "image-captioning"))]
         {
-            usize::from(self.printed.force_unload()) + usize::from(self.formula.force_unload())
+            usize::from(self.printed.force_unload())
+                + usize::from(self.handwriting.force_unload())
+                + usize::from(self.formula.force_unload())
         }
     }
 
-    fn init_printed_engine(&self) -> Result<Arc<OcrEngine>> {
-        let det = if self.printed_model_dir.is_absolute() {
-            self.printed_model_dir.join("det")
+    fn resolve_model_base(&self, dir: &Path) -> PathBuf {
+        if dir.is_absolute() {
+            dir.to_path_buf()
         } else {
-            self.models_dir.join(&self.printed_model_dir).join("det")
-        };
-        let rec = if self.printed_model_dir.is_absolute() {
-            self.printed_model_dir.join("rec")
-        } else {
-            self.models_dir.join(&self.printed_model_dir).join("rec")
-        };
+            self.models_dir.join(dir)
+        }
+    }
+
+    fn build_ppocr_engine(&self, det: PathBuf, rec: PathBuf) -> Result<Arc<OcrEngine>> {
         if !det.is_dir() || !rec.is_dir() {
             return Err(DsearchError::ExternalTool(format!(
                 "PP-OCR models missing. Expected {} and {}",
@@ -129,6 +142,28 @@ impl RustOcrProvider {
             .build()
             .map(Arc::new)
             .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+    }
+
+    fn init_printed_engine(&self) -> Result<Arc<OcrEngine>> {
+        let base = self.resolve_model_base(&self.printed_model_dir);
+        self.build_ppocr_engine(base.join("det"), base.join("rec"))
+    }
+
+    fn handwriting_rec_dir(&self) -> PathBuf {
+        self.resolve_model_base(&self.handwriting_model_dir)
+            .join("rec")
+    }
+
+    fn init_handwriting_engine(&self) -> Result<Arc<OcrEngine>> {
+        let hw_base = self.resolve_model_base(&self.handwriting_model_dir);
+        let hw_det = hw_base.join("det");
+        let det = if hw_det.join("inference.onnx").is_file() {
+            hw_det
+        } else {
+            self.resolve_model_base(&self.printed_model_dir).join("det")
+        };
+        let rec = hw_base.join("rec");
+        self.build_ppocr_engine(det, rec)
     }
 
     fn init_formula_engine(&self) -> Result<Arc<texo_ocr::Ocr>> {
@@ -159,11 +194,7 @@ impl RustOcrProvider {
             .map_err(|e| DsearchError::ExternalTool(e.to_string()))
     }
 
-    fn run_printed(&self, path: &Path) -> Result<Vec<OcrBox>> {
-        let engine = self.printed.with_mut(
-            || self.init_printed_engine(),
-            |engine| Ok(Arc::clone(engine)),
-        )?;
+    fn run_engine(engine: &OcrEngine, path: &Path) -> Result<Vec<OcrBox>> {
         let results = engine
             .run_from_path(path)
             .map_err(|e| DsearchError::ExternalTool(e.to_string()))?;
@@ -187,6 +218,25 @@ impl RustOcrProvider {
                 })
             })
             .collect())
+    }
+
+    fn run_printed(&self, path: &Path) -> Result<Vec<OcrBox>> {
+        let engine = self.printed.with_mut(
+            || self.init_printed_engine(),
+            |engine| Ok(Arc::clone(engine)),
+        )?;
+        Self::run_engine(&engine, path)
+    }
+
+    fn run_handwriting(&self, path: &Path) -> Result<Vec<OcrBox>> {
+        if !self.handwriting_rec_dir().join("inference.onnx").is_file() {
+            return self.run_printed(path);
+        }
+        let engine = self.handwriting.with_mut(
+            || self.init_handwriting_engine(),
+            |engine| Ok(Arc::clone(engine)),
+        )?;
+        Self::run_engine(&engine, path)
     }
 }
 
@@ -215,6 +265,10 @@ impl OcrProvider for RustOcrProvider {
 
     fn ocr_boxes(&self, image_path: &Path) -> Result<Vec<OcrBox>> {
         self.run_printed(image_path)
+    }
+
+    fn ocr_handwriting_boxes(&self, image_path: &Path) -> Result<Vec<OcrBox>> {
+        self.run_handwriting(image_path)
     }
 
     fn ocr_math_latex(&self, image_path: &Path) -> Result<String> {

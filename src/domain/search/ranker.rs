@@ -153,6 +153,29 @@ pub fn similarity_ratio(a: &str, b: &str) -> f64 {
     (2.0 * (matches as f64)) / (total as f64)
 }
 
+/// Fuzzy similarity threshold for typo-tolerant OCR token matching.
+pub fn fuzzy_token_threshold(query_tok: &str) -> f64 {
+    if query_tok.chars().count() >= 6 {
+        0.68
+    } else {
+        0.72
+    }
+}
+
+/// Similarity between a query token and a candidate document token, returning
+/// `0.0` for tokens too short or differing too widely in length.
+pub fn fuzzy_token_similarity(query_tok: &str, candidate_word: &str) -> f64 {
+    if query_tok == candidate_word {
+        return 1.0;
+    }
+    let q_len = query_tok.chars().count();
+    let c_len = candidate_word.chars().count();
+    if q_len < 4 || c_len < 4 || q_len.abs_diff(c_len) > 3 {
+        return 0.0;
+    }
+    similarity_ratio(query_tok, candidate_word)
+}
+
 pub fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -217,6 +240,33 @@ pub fn inspect_passage_and_phrase(
         }
     }
 
+    if best_hits == 0 {
+        let mut best_fuzzy = 0.0_f64;
+        for line in body_lines_src.lines() {
+            let clean = collapse_whitespace(line);
+            if clean.chars().count() < 4 {
+                continue;
+            }
+            let line_toks = extract_raw_tokens(&clean);
+            let score: f64 = q_tokens
+                .iter()
+                .filter(|qt| qt.chars().count() >= 4)
+                .map(|qt| {
+                    let thresh = fuzzy_token_threshold(qt);
+                    let sim = line_toks
+                        .iter()
+                        .map(|lt| fuzzy_token_similarity(qt, lt))
+                        .fold(0.0_f64, f64::max);
+                    if sim >= thresh { sim } else { 0.0 }
+                })
+                .sum();
+            if score > best_fuzzy {
+                best_fuzzy = score;
+                best_line = clean.chars().take(120).collect();
+            }
+        }
+    }
+
     if best_hits == 0 && best_line.is_empty() {
         let short_src: String = body.chars().take(4_000).collect();
         for line in short_src.lines() {
@@ -257,7 +307,8 @@ pub fn locate_match_line(body: &str, raw_query_norm: &str, q_tokens: &[String]) 
 }
 
 /// Index into `pages` of the page that best matches: pages containing the whole
-/// phrase win, then pages with the most distinct query tokens (earlier page on ties).
+/// phrase win, then pages with the most distinct exact query tokens, then fuzzy
+/// token matches (for typo-tolerant handwriting OCR), preferring earlier pages on ties.
 pub fn best_pdf_page(
     pages: &[(i64, String, String)],
     raw_query_norm: &str,
@@ -267,13 +318,28 @@ pub fn best_pdf_page(
     let mut best: Option<(usize, usize)> = None; // (score, index)
     for (i, (_, body, _)) in pages.iter().enumerate() {
         let norm = collapse_whitespace(body).to_ascii_lowercase();
-        let hits = extract_raw_tokens(&norm)
+        let page_toks = extract_raw_tokens(&norm);
+        let page_tok_set: HashSet<&str> = page_toks.iter().map(|s| s.as_str()).collect();
+        let exact_hits = page_tok_set
             .iter()
-            .filter(|t| tok_set.contains(t.as_str()))
-            .collect::<HashSet<_>>()
-            .len();
+            .filter(|t| tok_set.contains(**t))
+            .count();
+        let mut fuzzy_pts = 0usize;
+        for qt in &tok_set {
+            if page_tok_set.contains(qt) || qt.chars().count() < 4 {
+                continue;
+            }
+            let thresh = fuzzy_token_threshold(qt);
+            let max_sim = page_tok_set
+                .iter()
+                .map(|pt| fuzzy_token_similarity(qt, pt))
+                .fold(0.0_f64, f64::max);
+            if max_sim >= thresh {
+                fuzzy_pts += (max_sim * 60.0).round() as usize;
+            }
+        }
         let phrase = !raw_query_norm.is_empty() && norm.contains(raw_query_norm);
-        let score = if phrase { 1000 } else { 0 } + hits;
+        let score = if phrase { 10_000 } else { 0 } + exact_hits * 100 + fuzzy_pts;
         if score > best.map(|b| b.0).unwrap_or(0) {
             best = Some((score, i));
         }
@@ -328,5 +394,22 @@ mod tests {
         assert!(explained.contains("tfidf=0.500"));
         assert!(explained.contains("bm25=4.00"));
         assert!(explained.contains("phrase=+750.0"));
+    }
+
+    #[test]
+    fn best_pdf_page_falls_back_to_fuzzy_handwriting_ocr_matches() {
+        let pages = vec![
+            (1, "Cover sheet for physics lecture".to_string(), String::new()),
+            (2, "Definition of Entopy and spontaneous heat flow".to_string(), String::new()),
+            (3, "Double Integrelk in polor coordinates".to_string(), String::new()),
+        ];
+        assert_eq!(
+            best_pdf_page(&pages, "entropy", &["entropy".into()]),
+            Some(1)
+        );
+        assert_eq!(
+            best_pdf_page(&pages, "polar integral", &["polar".into(), "integral".into()]),
+            Some(2)
+        );
     }
 }

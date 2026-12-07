@@ -362,6 +362,7 @@ pub fn emit_daemon_event(state_dir: &Path, kind: &str, title: &str, body: &str, 
     }
 }
 
+#[allow(dead_code)]
 pub fn read_daemon_events(state_dir: &Path, since_id: u64) -> Vec<DaemonEvent> {
     let path = state_dir.join("events.jsonl");
     let Ok(raw) = fs::read_to_string(path) else {

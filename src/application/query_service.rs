@@ -1,10 +1,6 @@
-use crate::adapters::calendar::evolution_db::EvolutionDbStore;
-use crate::adapters::calendar::ics_files::IcsFilesStore;
 use crate::adapters::ml::embeddings::{FastEmbedProvider, CLIP_MODEL_ID, TEXT_MODEL_ID};
 use crate::adapters::sqlite::knowledge::KnowledgeStore;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
-use crate::adapters::wayland::hyprland::HyprlandDesktop;
-use crate::application::calendar_service::CalendarService;
 use crate::config::AppConfig;
 use crate::domain::document::SearchHit;
 use crate::domain::search::filters::ParsedQuery;
@@ -216,9 +212,8 @@ impl<'a> QueryService<'a> {
     }
 }
 
-/// Shared unified search across files, saved knowledge (web pages, conversations,
-/// answers), and local calendars, applying inline filters consistently across
-/// CLI commands (`query`, `search`) and HTTP APIs (`/api/search`, `/api/launcher`).
+/// Shared unified search across files and saved knowledge (web pages and
+/// conversations), applying inline filters consistently across CLI commands.
 pub fn unified_search(
     cfg: &AppConfig,
     raw_query: &str,
@@ -230,63 +225,11 @@ pub fn unified_search(
     let limit = limit.clamp(1, 100);
     let mut results: Vec<UnifiedSearchHit> = Vec::new();
 
-    // 1. Calendar search when `in:calendar`, `type:calendar`, or `source:calendar` is present.
-    if parsed.wants_calendar() {
-        let ics_store = IcsFilesStore::new(cfg.ics_globs.clone());
-        let evo_store = EvolutionDbStore::new(cfg.evolution_db_globs.clone());
-        let desktop = HyprlandDesktop;
-        let cal = CalendarService::new(
-            vec![&ics_store, &evo_store],
-            &desktop,
-            cfg.default_event_duration_mins,
-        );
-        let from = parsed.after_date_prefix.as_deref();
-        if let Ok(events) = cal.list_upcoming(from, 365) {
-            for ev in events {
-                if !parsed.matches_calendar_event(&ev.title, &ev.start) {
-                    continue;
-                }
-                let when = if ev.all_day {
-                    format!("{} (all day)", ev.start.get(..10).unwrap_or(&ev.start))
-                } else {
-                    format!("{} → {}", ev.start, ev.end)
-                };
-                results.push(UnifiedSearchHit {
-                    kind: "calendar".into(),
-                    id: format!("cal:{}:{}", ev.start, ev.title),
-                    title: ev.title.clone(),
-                    path: ev.start.clone(),
-                    source: "calendar".into(),
-                    snippet: when,
-                    score: 100.0,
-                    url: None,
-                    page: None,
-                    line: None,
-                    updated_at: None,
-                    size: None,
-                    is_dir: false,
-                    preview: String::new(),
-                    explain: include_explain.then(|| ScoreBreakdown {
-                        final_score: 100.0,
-                        coverage: 1.0,
-                        coverage_multiplier: 1.0,
-                        channels: vec!["calendar".into()],
-                        ..ScoreBreakdown::default()
-                    }),
-                });
-                if results.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-
     if !cfg.db_path.exists() {
-        results.truncate(limit);
         return Ok(results);
     }
 
-    // 2. Saved knowledge (web pages, conversations, saved AI answers).
+    // 1. Saved knowledge (web pages, conversations).
     if parsed.wants_knowledge() && (!parsed.text.trim().is_empty() || parsed.has_filters()) {
         if let Ok(knowledge) = KnowledgeStore::open(&cfg.db_path) {
             let fetch = if parsed.has_filters() {

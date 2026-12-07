@@ -68,7 +68,8 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
         idle_timeout,
-    );
+    )
+    .with_handwriting_model_dir(cfg.settings.models.ocr_handwriting.clone().into());
     let embeddings = FastEmbedProvider::with_idle_timeout(
         cfg.models_dir.clone(),
         cfg.inference_threads,

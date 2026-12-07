@@ -9,10 +9,12 @@ make models
 ```
 
 This downloads:
-- PP-OCRv6 Tiny detector and recognizer ONNX exports plus their configuration.
-  The official tiny tier is approximately 6 MB combined and is Apache-2.0.
-- Texo Distill FP16 GGUF for mathematical formula recognition. The model is
-  approximately 39 MB and is AGPL-3.0-only.
+- PP-OCRv6 Tiny detector and recognizer ONNX exports plus their configuration
+  for fast printed PDFs & screenshots (~6 MB combined, Apache-2.0).
+- PP-OCRv5 Mobile detector and recognizer ONNX exports for higher-accuracy
+  handwritten/canvas note OCR (~20 MB combined, Apache-2.0).
+- Texo Distill FP16 GGUF for mathematical formula recognition (~39 MB,
+  AGPL-3.0-only).
 
 Expected layout:
 
@@ -23,9 +25,13 @@ models/
     det/inference.yml
     rec/inference.onnx
     rec/inference.yml
+  ppocr-handwriting/
+    det/inference.onnx
+    det/inference.yml
+    rec/inference.onnx
+    rec/inference.yml
   texo-distill-f16.gguf
-  handwriting/       # future dedicated handwritten prose model
-  embeddings/        # future text and joint image/text encoders
+  embeddings/        # MiniLM text + CLIP image/text encoders
 ```
 
 The Rust PP-OCR adapter loads both stages from their directories. Texo loads
@@ -35,13 +41,15 @@ the dsearch binary and no network access is performed during inference.
 ## Current support boundary
 
 - Printed text: PP-OCRv6 Tiny through the pure-Rust `pure-onnx-ocr` pipeline.
+- Handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`): rendered to clean
+  white-background, black-ink, ruling-free PNGs (`scrvn2write render --ocr`)
+  and OCR'd with PP-OCRv5 Mobile (`models.ocr_handwriting`, automatic fallback
+  to `models.ocr_printed` if not installed), paired with SQLite FTS5
+  `trigram` typo-tolerant page search.
 - Formula crops: Texo Rust recognizer, output as LaTeX.
 - Handwritten formula recognition: Texo's published evaluation includes
   handwritten mathematical expressions. This does not make it a general
   handwritten-prose recognizer.
-- Handwritten prose: a dedicated TrOCR handwritten-line adapter is not wired
-  yet. The PP-OCR path may read neat handwriting, but it is not advertised as
-  handwriting-specialised.
 - PDF page OCR uses one-pass text extraction and renders only scanned pages that require OCR.
 - Text semantic retrieval uses MiniLM; shared CLIP vectors support image-to-text and image-to-image retrieval.
 - Hybrid search fuses lexical, document-vector, and visual-vector candidates with reciprocal-rank fusion.
