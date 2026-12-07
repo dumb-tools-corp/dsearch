@@ -278,6 +278,12 @@ impl OcrProvider for RustOcrProvider {
     fn unload_idle_models(&self) -> usize {
         self.unload_idle_at(Instant::now())
     }
+
+    fn force_unload_models(&self) -> usize {
+        usize::from(self.printed.force_unload())
+            + usize::from(self.handwriting.force_unload())
+            + usize::from(self.formula.force_unload())
+    }
 }
 
 // SmolVLM-256M-Instruct is opt-in because even the 256M checkpoint has a much
@@ -345,6 +351,17 @@ impl CaptionProvider for RustOcrProvider {
         #[cfg(feature = "image-captioning")]
         {
             usize::from(self.captioner.unload_if_idle(Instant::now()))
+        }
+        #[cfg(not(feature = "image-captioning"))]
+        {
+            0
+        }
+    }
+
+    fn force_unload_captioner(&self) -> usize {
+        #[cfg(feature = "image-captioning")]
+        {
+            usize::from(self.captioner.force_unload())
         }
         #[cfg(not(feature = "image-captioning"))]
         {

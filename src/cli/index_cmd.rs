@@ -6,7 +6,7 @@ use crate::adapters::sqlite::repo::SqliteIndexRepository;
 use crate::application::resources::{
     apply_background_priority, evaluate_heavy_ml_pause, WorkerThrottle,
 };
-use crate::application::sync_service::SyncService;
+use crate::application::sync_service::{trim_process_heap, SyncService};
 use crate::config::AppConfig;
 use crate::domain::document::is_image_extension;
 use crate::error::Result;
@@ -193,6 +193,10 @@ fn embed_existing(
             break;
         }
     }
+
+    // Unload text embedding model before loading CLIP vision so both never sit in RAM together.
+    embeddings.force_unload_models();
+    trim_process_heap();
 
     if limit == 0 || documents + images < limit {
         for (path, is_dir) in repo.all_indexed_paths()? {

@@ -60,21 +60,6 @@ impl SqliteIndexRepository {
             }
         }
 
-        let mut doc_rows: Vec<(String, String, f64)> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT path, term, tf_w FROM doc_terms ORDER BY path")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                doc_rows.push(row?);
-            }
-        }
-
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM idf_stats", [])?;
         {
@@ -86,13 +71,22 @@ impl SqliteIndexRepository {
 
         tx.execute("DELETE FROM term_postings", [])?;
         {
+            // Stream `doc_terms` via its `(path, term)` primary key instead of
+            // materialising every row in memory at once.
+            let mut select_terms =
+                tx.prepare("SELECT path, term, tf_w FROM doc_terms ORDER BY path")?;
             let mut ins =
                 tx.prepare("INSERT INTO term_postings (term, path, weight) VALUES (?1, ?2, ?3)")?;
 
             let mut cur_path: Option<String> = None;
             let mut cur_items: Vec<(String, f64)> = Vec::new();
+            let mut rows = select_terms.query([])?;
 
-            for (path, term, tf_w) in doc_rows {
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let term: String = row.get(1)?;
+                let tf_w: f64 = row.get(2)?;
+
                 if cur_path.as_deref() != Some(path.as_str()) {
                     if let Some(ref prev_p) = cur_path {
                         let hb = *has_body_map.get(prev_p).unwrap_or(&false);

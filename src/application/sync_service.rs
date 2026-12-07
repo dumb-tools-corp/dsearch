@@ -13,11 +13,11 @@ use crate::ports::extractor::{
 };
 use crate::ports::repository::IndexRepository;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -597,15 +597,15 @@ impl<'a> SyncService<'a> {
             } else {
                 HashSet::new()
             };
-            let mut queue: Vec<(FileEntry, bool, bool)> = Vec::new();
+            let mut queue: Vec<(FileEntry, bool, bool, bool)> = Vec::new();
 
             for entry in entries {
                 if entry.is_dir || !self.extractor.is_indexable_image(&entry.path, entry.size) {
                     continue;
                 }
                 let p_str = entry.path.to_string_lossy().to_string();
-                let needs_clip_embedding = if self.cfg.embeddings_enabled {
-                    let clip_missing = !clip_embedded.contains(&p_str);
+                let clip_missing = self.cfg.embeddings_enabled && !clip_embedded.contains(&p_str);
+                let text_missing = if self.cfg.embeddings_enabled {
                     let text_available = img_cached
                         .get(&p_str)
                         .map(|cached| {
@@ -614,8 +614,7 @@ impl<'a> SyncService<'a> {
                                 .is_empty()
                         })
                         .unwrap_or(false);
-                    let text_missing = text_available && !text_embedded.contains(&p_str);
-                    clip_missing || text_missing
+                    text_available && !text_embedded.contains(&p_str)
                 } else {
                     false
                 };
@@ -625,22 +624,29 @@ impl<'a> SyncService<'a> {
                         entry,
                         self.cfg.settings.indexing.images.ocr,
                         self.cfg.settings.indexing.images.captions,
+                        self.cfg.embeddings_enabled,
                     )),
                     Some(ic) if ic.mtime != entry.mtime || ic.size != entry.size => {
                         queue.push((
                             entry,
                             self.cfg.settings.indexing.images.ocr,
                             self.cfg.settings.indexing.images.captions,
+                            self.cfg.embeddings_enabled,
                         ));
                     }
                     Some(_ic) if ocr_pending && self.cfg.settings.indexing.images.ocr => {
-                        queue.push((entry, true, self.cfg.settings.indexing.images.captions));
+                        queue.push((
+                            entry,
+                            true,
+                            self.cfg.settings.indexing.images.captions,
+                            clip_missing,
+                        ));
                     }
-                    Some(_ic) if needs_clip_embedding => {
-                        queue.push((entry, false, false));
+                    Some(_ic) if clip_missing || text_missing => {
+                        queue.push((entry, false, false, clip_missing));
                     }
                     Some(ic) if retag && ic.caption_text.trim().is_empty() => {
-                        queue.push((entry, false, true));
+                        queue.push((entry, false, true, clip_missing));
                     }
                     _ => {}
                 }
@@ -650,46 +656,93 @@ impl<'a> SyncService<'a> {
                 queue.truncate(limit);
             }
 
+            // Process images in sequential model phases per bounded chunk so only one
+            // ML runtime (PP-OCR, captioner, MiniLM, or CLIP vision) is resident in RAM
+            // at a time, and rebuild the sparse index only once after all models unload.
+            let sub_batch_size = self.cfg.image_batch_size.max(1);
+            let phase_chunk_size = (sub_batch_size * 8).max(16);
             let mut processed = 0usize;
-            for batch in queue.chunks(self.cfg.image_batch_size) {
+            let mut paused = false;
+
+            for chunk in queue.chunks(phase_chunk_size) {
                 if self.heavy_ml_guard().paused {
                     break;
                 }
                 let _permit = self.throttle.acquire();
-                let batch_started = Instant::now();
+                let chunk_started = Instant::now();
+
+                // Phase 1: OCR (only PP-OCR loaded). Claim jobs per sub-batch so an
+                // early battery/load pause never leaves unattempted jobs stuck in processing.
                 let mut claimed = HashSet::new();
-                for (entry, need_ocr, _) in batch {
-                    if *need_ocr {
-                        let path = entry.path.to_string_lossy().to_string();
-                        self.repo.enqueue_model_job(&path, "image_ocr")?;
-                        if self.repo.claim_model_job(&path, "image_ocr")? {
-                            claimed.insert(path);
+                let mut ocr_map: HashMap<String, String> = HashMap::new();
+                let ocr_candidates: Vec<String> = chunk
+                    .iter()
+                    .filter(|(_, need_ocr, _, _)| *need_ocr)
+                    .map(|(entry, _, _, _)| entry.path.to_string_lossy().to_string())
+                    .collect();
+
+                if !ocr_candidates.is_empty() {
+                    for sub in ocr_candidates.chunks(sub_batch_size) {
+                        if self.heavy_ml_guard().paused {
+                            paused = true;
+                            break;
+                        }
+                        let mut targets = Vec::new();
+                        for path in sub {
+                            self.repo.enqueue_model_job(path, "image_ocr")?;
+                            if self.repo.claim_model_job(path, "image_ocr")? {
+                                claimed.insert(path.clone());
+                                targets.push(path.clone());
+                            }
+                        }
+                        if !targets.is_empty() {
+                            ocr_map.extend(self.ocr.batch_ocr_text(&targets));
                         }
                     }
+                    self.ocr.force_unload_models();
+                    trim_process_heap();
                 }
-                let ocr_targets: Vec<String> = batch
+
+                // Only advance items whose OCR (when needed) was actually claimed and run.
+                let active_items: Vec<&(FileEntry, bool, bool, bool)> = chunk
                     .iter()
-                    .filter(|(entry, need_ocr, _)| {
-                        *need_ocr && claimed.contains(&entry.path.to_string_lossy().to_string())
+                    .filter(|(entry, need_ocr, _, _)| {
+                        let p_str = entry.path.to_string_lossy();
+                        if *need_ocr {
+                            claimed.contains(p_str.as_ref())
+                        } else {
+                            !paused
+                        }
                     })
-                    .map(|(e, _, _)| e.path.to_string_lossy().to_string())
                     .collect();
-                let cap_targets: Vec<String> = batch
+
+                // Phase 2: Captioning (only captioner loaded).
+                let mut cap_map: HashMap<String, String> = HashMap::new();
+                let cap_candidates: Vec<String> = active_items
                     .iter()
-                    .filter(|(_, _, need_cap)| *need_cap)
-                    .map(|(e, _, _)| e.path.to_string_lossy().to_string())
+                    .filter(|(_, _, need_cap, _)| *need_cap)
+                    .map(|(entry, _, _, _)| entry.path.to_string_lossy().to_string())
                     .collect();
+                if !cap_candidates.is_empty() && !paused {
+                    for sub in cap_candidates.chunks(sub_batch_size) {
+                        if self.heavy_ml_guard().paused {
+                            paused = true;
+                            break;
+                        }
+                        cap_map.extend(self.captioner.batch_captions(sub));
+                    }
+                    self.captioner.force_unload_captioner();
+                    trim_process_heap();
+                }
 
-                let ocr_map = self.ocr.batch_ocr_text(&ocr_targets);
-                let cap_map = self.captioner.batch_captions(&cap_targets);
+                // Persist OCR/caption metadata and queue embedding work for the next phases.
+                let mut text_embed_targets: Vec<(String, String, String)> = Vec::new();
+                let mut clip_embed_targets: Vec<(PathBuf, String, String)> = Vec::new();
+                let mut chunk_processed = 0usize;
 
-                for (entry, need_ocr, need_cap) in batch {
+                for (entry, need_ocr, need_cap, need_clip) in &active_items {
                     let p_str = entry.path.to_string_lossy().to_string();
                     let prev_ic = img_cached.get(&p_str);
-                    // Jobs already claimed by another process are left untouched.
-                    if *need_ocr && !claimed.contains(&p_str) {
-                        continue;
-                    }
                     // A missing map entry means inference failed. Preserve any
                     // previous OCR text, but still retain an independent CLIP vector
                     // and successful caption so one failed model cannot block retrieval.
@@ -702,7 +755,7 @@ impl<'a> SyncService<'a> {
                     } else {
                         prev_ic.map(|c| c.ocr_text.clone()).unwrap_or_default()
                     };
-                    let cap_txt = if *need_cap {
+                    let cap_txt = if *need_cap && cap_map.contains_key(&p_str) {
                         cap_map.get(&p_str).cloned().unwrap_or_default()
                     } else {
                         prev_ic.map(|c| c.caption_text.clone()).unwrap_or_default()
@@ -726,35 +779,17 @@ impl<'a> SyncService<'a> {
                     })?;
                     self.repo
                         .upsert_document(entry, title, &body, has_body, &terms)?;
+
                     if self.cfg.embeddings_enabled {
                         let hash = hash_file_blake3(&entry.path).unwrap_or_default();
                         if has_body {
-                            match self.embeddings.embed_document(&body) {
-                                Ok(vector) => self.repo.upsert_embedding(
-                                    &p_str,
-                                    TEXT_MODEL_ID,
-                                    "text",
-                                    &vector,
-                                    &hash,
-                                )?,
-                                Err(error) => eprintln!(
-                                    "dsearch: image text embedding failed for {p_str}: {error}"
-                                ),
-                            }
+                            text_embed_targets.push((p_str.clone(), body, hash.clone()));
                         }
-                        match self.embeddings.embed_image(&entry.path) {
-                            Ok(vector) => self.repo.upsert_embedding(
-                                &p_str,
-                                CLIP_MODEL_ID,
-                                "clip",
-                                &vector,
-                                &hash,
-                            )?,
-                            Err(error) => {
-                                eprintln!("dsearch: image embedding failed for {p_str}: {error}")
-                            }
+                        if *need_clip {
+                            clip_embed_targets.push((entry.path.clone(), p_str.clone(), hash));
                         }
                     }
+
                     if *need_ocr {
                         if ocr_failed {
                             self.repo.fail_model_job(&p_str, "image_ocr")?;
@@ -762,19 +797,88 @@ impl<'a> SyncService<'a> {
                             self.repo.complete_model_job(&p_str, "image_ocr")?;
                         }
                     }
-                    processed += 1;
+                    chunk_processed += 1;
                 }
 
-                self.repo.rebuild_sparse_index_if_needed(true)?;
-                self.repo.record_worker_metric(
-                    "image_sync_batch",
-                    batch_started.elapsed().as_millis() as u64,
-                    current_rss_bytes(),
-                    batch.len(),
-                )?;
-                bump_revision(&self.cfg.rev_file);
-                // Yield briefly between ML batches to keep laptop thermals and fans calm.
+                // Phase 3: Text embeddings (only MiniLM loaded).
+                if self.cfg.embeddings_enabled && !text_embed_targets.is_empty() && !paused {
+                    for (p_str, body, hash) in &text_embed_targets {
+                        if self.heavy_ml_guard().paused {
+                            paused = true;
+                            break;
+                        }
+                        match self.embeddings.embed_document(body) {
+                            Ok(vector) => self.repo.upsert_embedding(
+                                p_str,
+                                TEXT_MODEL_ID,
+                                "text",
+                                &vector,
+                                hash,
+                            )?,
+                            Err(error) => eprintln!(
+                                "dsearch: image text embedding failed for {p_str}: {error}"
+                            ),
+                        }
+                    }
+                    self.embeddings.force_unload_models();
+                    trim_process_heap();
+                }
+
+                // Phase 4: CLIP vision embeddings (only CLIP vision loaded, batched).
+                if self.cfg.embeddings_enabled && !clip_embed_targets.is_empty() && !paused {
+                    let clip_batch_size = sub_batch_size.max(2);
+                    for sub in clip_embed_targets.chunks(clip_batch_size) {
+                        if self.heavy_ml_guard().paused {
+                            paused = true;
+                            break;
+                        }
+                        let paths: Vec<PathBuf> =
+                            sub.iter().map(|(path, _, _)| path.clone()).collect();
+                        let results = self.embeddings.embed_images(&paths);
+                        for ((_, p_str, hash), result) in sub.iter().zip(results) {
+                            match result {
+                                Ok(vector) => self.repo.upsert_embedding(
+                                    p_str,
+                                    CLIP_MODEL_ID,
+                                    "clip",
+                                    &vector,
+                                    hash,
+                                )?,
+                                Err(error) => {
+                                    eprintln!("dsearch: image embedding failed for {p_str}: {error}")
+                                }
+                            }
+                        }
+                    }
+                    self.embeddings.force_unload_models();
+                    trim_process_heap();
+                }
+
+                processed += chunk_processed;
+                if chunk_processed > 0 {
+                    self.repo.record_worker_metric(
+                        "image_sync_batch",
+                        chunk_started.elapsed().as_millis() as u64,
+                        current_rss_bytes(),
+                        chunk_processed,
+                    )?;
+                    bump_revision(&self.cfg.rev_file);
+                }
+                if paused {
+                    break;
+                }
+                // Yield briefly between chunks to keep laptop thermals and fans calm.
                 std::thread::sleep(Duration::from_millis(200));
+            }
+
+            // Phase 5: Rebuild sparse TF-IDF postings once with all ML models unloaded.
+            self.ocr.force_unload_models();
+            self.captioner.force_unload_captioner();
+            self.embeddings.force_unload_models();
+            trim_process_heap();
+            if processed > 0 {
+                self.repo.rebuild_sparse_index_if_needed(true)?;
+                bump_revision(&self.cfg.rev_file);
             }
 
             Ok(processed)
@@ -1145,6 +1249,142 @@ mod integration_tests {
             steady.updated, 0,
             "empty-body files and 0-byte PDFs must stay quiescent on subsequent syncs"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_images_unloads_models_between_phases_and_batches_clip() {
+        use std::sync::Mutex;
+
+        struct PhaseTracker {
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl PhaseTracker {
+            fn push(&self, event: &'static str) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+        impl OcrProvider for PhaseTracker {
+            fn batch_ocr_text(&self, paths: &[String]) -> HashMap<String, String> {
+                self.push("ocr");
+                paths
+                    .iter()
+                    .map(|p| (p.clone(), "detected text".into()))
+                    .collect()
+            }
+            fn ocr_boxes(
+                &self,
+                _image_path: &Path,
+            ) -> Result<Vec<crate::domain::ocr::layout::OcrBox>> {
+                Ok(Vec::new())
+            }
+            fn force_unload_models(&self) -> usize {
+                self.push("unload_ocr");
+                1
+            }
+        }
+        impl CaptionProvider for PhaseTracker {
+            fn batch_captions(&self, paths: &[String]) -> HashMap<String, String> {
+                self.push("caption");
+                paths.iter().map(|p| (p.clone(), "caption".into())).collect()
+            }
+            fn force_unload_captioner(&self) -> usize {
+                self.push("unload_caption");
+                1
+            }
+        }
+        impl EmbeddingProvider for PhaseTracker {
+            fn embed_document(&self, _text: &str) -> Result<Vec<f32>> {
+                self.push("embed_text");
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_clip_text(&self, _text: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_image(&self, _path: &Path) -> Result<Vec<f32>> {
+                self.push("embed_image_single");
+                Ok(vec![0.0, 1.0, 0.0])
+            }
+            fn embed_images(&self, paths: &[PathBuf]) -> Vec<Result<Vec<f32>>> {
+                self.push("embed_images_batch");
+                paths.iter().map(|_| Ok(vec![0.0, 1.0, 0.0])).collect()
+            }
+            fn force_unload_models(&self) -> usize {
+                self.push("unload_embed");
+                1
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("dsearch-phases-{}-{nonce}", std::process::id()));
+        let state = root.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let img1 = root.join("one.png");
+        let img2 = root.join("two.png");
+        let img3 = root.join("three.png");
+        std::fs::write(&img1, vec![1u8; 20_000]).unwrap();
+        std::fs::write(&img2, vec![2u8; 20_000]).unwrap();
+        std::fs::write(&img3, vec![3u8; 20_000]).unwrap();
+
+        let scanner = FixtureScanner(vec![entry(img1), entry(img2), entry(img3)]);
+        let extractor = FixtureExtractor;
+        let tracker = PhaseTracker {
+            events: Mutex::new(Vec::new()),
+        };
+        let mut settings = crate::config::DsearchSettings::default();
+        settings.indexing.images.captions = true;
+        settings.resources.pause_on_battery = false;
+        settings.resources.max_cpu_load_per_core = 0.0;
+        let cfg = AppConfig {
+            config_path: state.join("config.toml"),
+            state_dir: state.clone(),
+            db_path: state.join("index.db"),
+            cache_txt: state.join("files.txt"),
+            rev_file: state.join("index.rev"),
+            img_lock_path: state.join("images.pid"),
+            daemon_pid_path: state.join("daemon.pid"),
+            daemon_state_path: state.join("daemon-state.json"),
+            models_dir: root.join("models"),
+            search_roots: vec![root.clone()],
+            embeddings_enabled: true,
+            inference_threads: 2,
+            image_batch_size: 2,
+            pdf_page_limit: 50,
+            settings,
+        };
+        let repo = SqliteIndexRepository::open(&cfg.db_path).unwrap();
+        let service = SyncService::new(
+            &cfg, &repo, &scanner, &extractor, &tracker, &tracker, &tracker,
+        );
+
+        let res = service.sync_images(false, 0).unwrap();
+        assert!(res.contains("\"processed\":3"));
+
+        let events = tracker.events.lock().unwrap().clone();
+        let first_unload_ocr = events.iter().position(|e| *e == "unload_ocr").unwrap();
+        let first_caption = events.iter().position(|e| *e == "caption").unwrap();
+        let first_unload_caption = events.iter().position(|e| *e == "unload_caption").unwrap();
+        let first_embed_text = events.iter().position(|e| *e == "embed_text").unwrap();
+        let unload_embed_after_text = events
+            .iter()
+            .skip(first_embed_text)
+            .position(|e| *e == "unload_embed")
+            .unwrap()
+            + first_embed_text;
+        let first_embed_clip = events
+            .iter()
+            .position(|e| *e == "embed_images_batch")
+            .unwrap();
+
+        assert!(first_unload_ocr < first_caption);
+        assert!(first_unload_caption < first_embed_text);
+        assert!(unload_embed_after_text < first_embed_clip);
+        assert!(!events.contains(&"embed_image_single"));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -56,7 +56,6 @@ impl FastEmbedProvider {
         unloaded
     }
 
-    #[allow(dead_code)]
     pub fn force_unload_all(&self) -> usize {
         usize::from(self.text.force_unload())
             + usize::from(self.clip_text.force_unload())
@@ -209,8 +208,41 @@ impl EmbeddingProvider for FastEmbedProvider {
         normalise_mean(vectors)
     }
 
+    fn embed_images(&self, paths: &[PathBuf]) -> Vec<Result<Vec<f32>>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if paths.len() == 1 {
+            return vec![self.embed_image(&paths[0])];
+        }
+        if paths.iter().all(|path| path.is_file()) {
+            let batch_result = self.clip_image.with_mut(
+                || self.init_clip_image_model(),
+                |model| {
+                    model
+                        .embed(paths, Some(paths.len()))
+                        .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+                },
+            );
+            if let Ok(vectors) = batch_result {
+                if vectors.len() == paths.len() {
+                    return vectors
+                        .into_iter()
+                        .map(|vector| normalise_mean(vec![vector]))
+                        .collect();
+                }
+            }
+        }
+        // Fallback per-image so one unreadable/corrupt file does not fail the whole batch.
+        paths.iter().map(|path| self.embed_image(path)).collect()
+    }
+
     fn unload_idle_models(&self) -> usize {
         self.unload_idle_at(Instant::now())
+    }
+
+    fn force_unload_models(&self) -> usize {
+        self.force_unload_all()
     }
 }
 

@@ -2,7 +2,7 @@ use crate::domain::document::FileEntry;
 use crate::domain::ocr::layout::OcrBox;
 use crate::error::{DsearchError, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub trait FileScanner {
     fn scan(&self, max_depth: usize, max_results: usize) -> Vec<FileEntry>;
@@ -33,12 +33,20 @@ pub trait OcrProvider {
     fn unload_idle_models(&self) -> usize {
         0
     }
+    /// Immediately unload all loaded OCR models to reclaim RAM between pipeline phases.
+    fn force_unload_models(&self) -> usize {
+        0
+    }
 }
 
 pub trait CaptionProvider {
     fn batch_captions(&self, paths: &[String]) -> HashMap<String, String>;
     /// Unload any captioning models (e.g., SmolVLM-256M) that have exceeded their idle timeout.
     fn unload_idle_captioner(&self) -> usize {
+        0
+    }
+    /// Immediately unload any loaded captioning model.
+    fn force_unload_captioner(&self) -> usize {
         0
     }
 }
@@ -48,8 +56,16 @@ pub trait EmbeddingProvider {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>>;
     fn embed_clip_text(&self, text: &str) -> Result<Vec<f32>>;
     fn embed_image(&self, path: &Path) -> Result<Vec<f32>>;
+    /// Embed a batch of images. Implementations may override this to batch ONNX inference.
+    fn embed_images(&self, paths: &[PathBuf]) -> Vec<Result<Vec<f32>>> {
+        paths.iter().map(|path| self.embed_image(path)).collect()
+    }
     /// Unload any embedding models that have exceeded their idle timeout.
     fn unload_idle_models(&self) -> usize {
+        0
+    }
+    /// Immediately unload all loaded embedding models to reclaim RAM between pipeline phases.
+    fn force_unload_models(&self) -> usize {
         0
     }
 }
