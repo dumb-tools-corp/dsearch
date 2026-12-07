@@ -37,7 +37,11 @@ impl ParsedQuery {
 
         for token in raw.split_whitespace() {
             let lower = token.to_ascii_lowercase();
-            if let Some(val) = lower.strip_prefix("type:") {
+            if let Some(val) = lower
+                .strip_prefix("type:")
+                .or_else(|| lower.strip_prefix("filetype:"))
+                .or_else(|| lower.strip_prefix("ext:"))
+            {
                 for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let clean = part.trim_start_matches('.').to_string();
                     if !parsed.types.contains(&clean) {
@@ -253,6 +257,13 @@ mod tests {
         assert_eq!(q.after_raw.as_deref(), Some("2026-03"));
         assert_eq!(q.after_date_prefix.as_deref(), Some("2026-03-01"));
         assert!(q.after_timestamp.is_some());
+
+        let q2 = ParsedQuery::parse("literature review filetype:docx,epub ext:.scrvn");
+        assert_eq!(q2.text, "literature review");
+        assert_eq!(q2.types, vec!["docx", "epub", "scrvn"]);
+        assert!(q2.matches_file("/home/u/paper.docx", "doc", None));
+        assert!(q2.matches_file("/home/u/note.scrvn", "doc", None));
+        assert!(!q2.matches_file("/home/u/photo.png", "image", None));
     }
 
     #[test]
