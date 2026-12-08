@@ -6,6 +6,7 @@
     getSettings,
     indexerState,
     openPath,
+    preview,
     search,
     startIndexer,
     status,
@@ -14,6 +15,7 @@
     updateSetting,
     type EngineStatus,
     type IndexerState,
+    type PreviewPayload,
     type SearchHit,
     type SettingsPayload,
   } from "./lib/api";
@@ -30,6 +32,8 @@
 
   let indexer = $state<IndexerState | null>(null);
   let indexerBusy = $state(false);
+  let previewData = $state<PreviewPayload | null>(null);
+  let previewToken = 0;
 
   let showSettings = $state(false);
   let settings = $state<SettingsPayload | null>(null);
@@ -70,6 +74,108 @@
       .map((line) => line.trim())
       .filter(Boolean);
     await saveSetting("paths.roots", JSON.stringify(roots));
+  }
+
+  type SettingType = "bool" | "number" | "list" | "text";
+
+  interface SettingDef {
+    key: string;
+    label: string;
+    group: string;
+    type: SettingType;
+    min?: number;
+    max?: number;
+    step?: number;
+  }
+
+  const settingDefs: SettingDef[] = [
+    { group: "Search", key: "search.default_limit", label: "Default result limit", type: "number", min: 1, max: 100 },
+    { group: "Search", key: "search.include_hidden", label: "Include hidden files", type: "bool" },
+    { group: "Search", key: "search.scan_max_depth", label: "Maximum scan depth", type: "number", min: 1, max: 32 },
+    { group: "Search", key: "search.scan_max_results", label: "Maximum files per scan", type: "number", min: 100 },
+    { group: "Search", key: "search.excluded_directories", label: "Excluded directories (comma separated)", type: "list" },
+    { group: "Search", key: "search.excluded_extensions", label: "Excluded extensions (comma separated)", type: "list" },
+    { group: "Indexing", key: "indexing.embeddings_enabled", label: "Semantic embeddings", type: "bool" },
+    { group: "Indexing", key: "indexing.pdf.enabled", label: "Index PDFs", type: "bool" },
+    { group: "Indexing", key: "indexing.pdf.ocr_scanned_pages", label: "OCR scanned PDF pages", type: "bool" },
+    { group: "Indexing", key: "indexing.pdf.page_limit", label: "PDF page limit", type: "number", min: 0 },
+    { group: "Indexing", key: "indexing.notes.enabled", label: "Index handwritten notes", type: "bool" },
+    { group: "Indexing", key: "indexing.notes.ocr_pages", label: "OCR handwritten note pages", type: "bool" },
+    { group: "Indexing", key: "indexing.notes.page_limit", label: "Note page limit", type: "number", min: 0 },
+    { group: "Indexing", key: "indexing.notes.binary", label: "scrvn2write binary", type: "text" },
+    { group: "Indexing", key: "indexing.documents.enabled", label: "Index documents and eBooks", type: "bool" },
+    { group: "Indexing", key: "indexing.documents.epub", label: "EPUB", type: "bool" },
+    { group: "Indexing", key: "indexing.documents.docx", label: "DOCX", type: "bool" },
+    { group: "Indexing", key: "indexing.documents.pptx", label: "PPTX", type: "bool" },
+    { group: "Indexing", key: "indexing.documents.xlsx", label: "XLSX", type: "bool" },
+    { group: "Indexing", key: "indexing.documents.odf", label: "ODF", type: "bool" },
+    { group: "Indexing", key: "indexing.images.enabled", label: "Index images", type: "bool" },
+    { group: "Indexing", key: "indexing.images.ocr", label: "OCR images", type: "bool" },
+    { group: "Indexing", key: "indexing.images.captions", label: "Generate image captions", type: "bool" },
+    { group: "Indexing", key: "indexing.images.min_dimension", label: "Minimum image dimension", type: "number", min: 1 },
+    { group: "Indexing", key: "indexing.images.batch_size", label: "Image batch size", type: "number", min: 1 },
+    { group: "Resources", key: "resources.max_workers", label: "Concurrent ML workers", type: "number", min: 1, max: 8 },
+    { group: "Resources", key: "resources.max_inference_threads", label: "Maximum inference threads", type: "number", min: 1, max: 32 },
+    { group: "Resources", key: "resources.model_idle_timeout_seconds", label: "Unload idle models after (seconds)", type: "number", min: 0 },
+    { group: "Resources", key: "resources.nice_level", label: "Background nice level (0-19)", type: "number", min: 0, max: 19 },
+    { group: "Resources", key: "resources.ionice_idle", label: "Idle IO priority (Linux only)", type: "bool" },
+    { group: "Resources", key: "resources.pause_on_battery", label: "Pause heavy ML on battery", type: "bool" },
+    { group: "Resources", key: "resources.max_cpu_load_per_core", label: "Pause above CPU load per core", type: "number", min: 0, max: 1, step: 0.05 },
+    { group: "Watch", key: "watch.debounce_ms", label: "Debounce (ms)", type: "number", min: 0 },
+    { group: "Watch", key: "watch.reconcile_interval_seconds", label: "Reconcile interval (seconds)", type: "number", min: 5 },
+    { group: "Watch", key: "watch.poll_interval_ms", label: "Poll interval (ms)", type: "number", min: 10 },
+  ];
+
+  const settingGroups = [...new Set(settingDefs.map((def) => def.group))];
+
+  function readSetting(key: string): unknown {
+    let value: unknown = settings?.settings;
+    for (const part of key.split(".")) {
+      if (value == null || typeof value !== "object") return undefined;
+      value = (value as Record<string, unknown>)[part];
+    }
+    return value;
+  }
+
+  function boolValue(key: string): boolean {
+    return readSetting(key) === true;
+  }
+
+  function numberValue(key: string): number {
+    const value = readSetting(key);
+    return typeof value === "number" ? value : 0;
+  }
+
+  function textValue(key: string): string {
+    const value = readSetting(key);
+    if (Array.isArray(value)) return value.join(", ");
+    return typeof value === "string" ? value : value == null ? "" : String(value);
+  }
+
+  function defsFor(group: string): SettingDef[] {
+    return settingDefs.filter((def) => def.group === group);
+  }
+
+  function onBoolChange(key: string, event: Event) {
+    const checked = (event.currentTarget as HTMLInputElement).checked;
+    void saveSetting(key, checked ? "true" : "false");
+  }
+
+  function onTextChange(key: string, event: Event) {
+    void saveSetting(key, (event.currentTarget as HTMLInputElement).value);
+  }
+
+  function onNumberChange(key: string, event: Event) {
+    const raw = (event.currentTarget as HTMLInputElement).value.trim();
+    if (raw) void saveSetting(key, raw);
+  }
+
+  function onListChange(key: string, event: Event) {
+    const items = (event.currentTarget as HTMLInputElement).value
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    void saveSetting(key, JSON.stringify(items));
   }
 
   async function runSearch() {
@@ -190,6 +296,26 @@
     }
   }
 
+  async function loadPreview(hit: SearchHit) {
+    const token = ++previewToken;
+    previewData = null;
+    try {
+      const data = await preview(hit.path, hit.preview);
+      if (token === previewToken) previewData = data;
+    } catch {
+      if (token === previewToken) previewData = null;
+    }
+  }
+
+  $effect(() => {
+    const hit = selected;
+    if (!hit) {
+      previewData = null;
+      return;
+    }
+    void loadPreview(hit);
+  });
+
   const selectedDate = $derived(selected ? formatDate(selected.updated_at) : null);
   const statusText = $derived(summarizeStatus(engineStatus));
 
@@ -230,43 +356,47 @@
         </label>
         <button onclick={saveRoots}>Save roots</button>
 
-        <label class="field row">
-          <span>Default result limit</span>
-          <input
-            type="number"
-            min="1"
-            max="100"
-            value={settings.settings.search.default_limit}
-            onchange={(e) =>
-              saveSetting("search.default_limit", (e.currentTarget as HTMLInputElement).value)}
-          />
-        </label>
-
-        <label class="field row">
-          <span>Semantic embeddings</span>
-          <input
-            type="checkbox"
-            checked={settings.settings.indexing.embeddings_enabled}
-            onchange={(e) =>
-              saveSetting(
-                "indexing.embeddings_enabled",
-                (e.currentTarget as HTMLInputElement).checked ? "true" : "false",
-              )}
-          />
-        </label>
-
-        <label class="field row">
-          <span>Pause heavy ML on battery</span>
-          <input
-            type="checkbox"
-            checked={settings.settings.resources.pause_on_battery}
-            onchange={(e) =>
-              saveSetting(
-                "resources.pause_on_battery",
-                (e.currentTarget as HTMLInputElement).checked ? "true" : "false",
-              )}
-          />
-        </label>
+        {#each settingGroups as group}
+          <fieldset class="settings-group">
+            <legend>{group}</legend>
+            {#each defsFor(group) as def (def.key)}
+              {#if def.type === "bool"}
+                <label class="field row">
+                  <span>{def.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={boolValue(def.key)}
+                    onchange={(event) => onBoolChange(def.key, event)}
+                  />
+                </label>
+              {:else if def.type === "number"}
+                <label class="field row">
+                  <span>{def.label}</span>
+                  <input
+                    type="number"
+                    min={def.min}
+                    max={def.max}
+                    step={def.step}
+                    value={numberValue(def.key)}
+                    onchange={(event) => onNumberChange(def.key, event)}
+                  />
+                </label>
+              {:else}
+                <label class="field">
+                  <span>{def.label}</span>
+                  <input
+                    type="text"
+                    value={textValue(def.key)}
+                    onchange={(event) =>
+                      def.type === "list"
+                        ? onListChange(def.key, event)
+                        : onTextChange(def.key, event)}
+                  />
+                </label>
+              {/if}
+            {/each}
+          </fieldset>
+        {/each}
 
         <p class="meta">state: {settings.effective_paths.state_dir}</p>
         <p class="meta">models: {settings.effective_paths.models_dir}</p>
@@ -323,6 +453,15 @@
           {#if selectedDate} · updated {selectedDate}{/if}
         </p>
         {#if selected.snippet}<p class="snippet">{selected.snippet}</p>{/if}
+        {#if previewData?.kind === "image" && previewData.data_url}
+          <img
+            class="preview-image"
+            src={previewData.data_url}
+            alt={selected.title || selected.path}
+          />
+        {:else if previewData?.kind === "text" && previewData.text}
+          <pre class="preview-text">{previewData.text}</pre>
+        {/if}
         <button onclick={openSelected}>Open</button>
       {:else}
         <p class="muted">Select a result to preview it.</p>
@@ -391,6 +530,24 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+  }
+
+  .settings-group {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 0.45rem 0.8rem 0.7rem;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .settings-group legend {
+    padding: 0 0.35rem;
+    color: var(--muted);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
   }
 
   .field {
@@ -520,6 +677,30 @@
     font-size: 0.8rem;
     word-break: break-all;
     margin: 0 0 0.5rem;
+  }
+
+  .preview-image {
+    display: block;
+    max-width: 100%;
+    max-height: 340px;
+    object-fit: contain;
+    border-radius: 8px;
+    margin: 0.25rem 0 0.75rem;
+  }
+
+  .preview-text {
+    font: inherit;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.6rem 0.7rem;
+    max-height: 340px;
+    overflow: auto;
+    margin: 0.25rem 0 0.75rem;
   }
 
   .muted {

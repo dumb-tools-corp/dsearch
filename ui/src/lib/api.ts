@@ -91,6 +91,22 @@ export async function status(): Promise<EngineStatus> {
   return invoke<EngineStatus>("status");
 }
 
+export interface PreviewPayload {
+  kind: "text" | "image" | "none";
+  text?: string;
+  data_url?: string;
+}
+
+export async function preview(
+  path: string,
+  previewPath?: string,
+): Promise<PreviewPayload> {
+  return invoke<PreviewPayload>("preview", {
+    path,
+    previewPath: previewPath || null,
+  });
+}
+
 export async function openPath(path: string): Promise<void> {
   return invoke<void>("open_path", { path });
 }

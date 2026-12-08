@@ -45,8 +45,8 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [x] Runtime smoke test: app launches and stays up
 - [x] `get_settings` / `update_setting` commands (reuse `config set` validation)
 - [x] Settings view: roots, default limit, embeddings, battery pause
-- [ ] `preview` command (per-page/file preview payloads)
-- [ ] Settings view for exclusions and resource limits
+- [x] `preview` command (text previews, image and PDF/note page thumbnails)
+- [x] Settings view for exclusions and resource limits (grouped form over all writable keys)
 - [ ] Global hotkey + tray icon
 
 ### Phase 3: Windows parity
@@ -57,6 +57,7 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [ ] Windows file identity without opening each file (currently `file_identity` opens the file on Windows; this slows large scans)
 
 ### Phase 4: Background indexing
+- [x] The desktop app starts and stops the indexer (`dsearch-ui.exe indexer`)
 - [ ] "Run indexer at sign-in" toggle creating or removing a scheduled task (no admin rights)
 - [ ] UI reads indexer status over a named pipe
 - [ ] OneDrive placeholder detection before the first full index

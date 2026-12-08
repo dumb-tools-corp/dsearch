@@ -3,10 +3,11 @@
 //! Every command here is a thin adapter over `dsearch::api::Engine`, which keeps
 //! the frontend decoupled from the indexing internals.
 
-use dsearch::api::Engine;
+use dsearch::api::{Engine, PreviewPayload};
 use dsearch::application::query_service::UnifiedSearchHit;
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -80,6 +81,17 @@ fn search(
         engine
             .search(&query, limit.unwrap_or(20), semantic.unwrap_or(false))
             .map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+fn preview(
+    state: State<'_, AppState>,
+    path: String,
+    preview_path: Option<String>,
+) -> Result<PreviewPayload, String> {
+    with_engine(&state, |engine| {
+        Ok(engine.preview(Path::new(&path), preview_path.as_deref().map(Path::new)))
     })
 }
 
@@ -267,6 +279,7 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             search,
+            preview,
             status,
             db_path,
             get_settings,
