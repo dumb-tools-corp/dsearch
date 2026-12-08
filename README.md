@@ -1,6 +1,6 @@
 # dsearch
 
-`dsearch` (v0.2.2) is a local-first file, document, handwritten-note, and multimodal search engine written in Rust. It indexes local directories, extracts text and thumbnails from Office/eBook archives and handwritten notebooks, runs local OCR (printed + dedicated handwriting) and optional dense vector embeddings, and exposes a clean human-friendly terminal CLI (`dsearch search` / `dsearch find`) alongside a machine-readable JSON CLI (`dsearch query`) for launchers and scripts.
+`dsearch` is a local-first file, document, handwritten-note, and multimodal search engine written in Rust. It indexes local directories, extracts text and thumbnails from Office/eBook archives and handwritten notebooks, runs local OCR (printed + dedicated handwriting) and optional dense vector embeddings, and exposes a clean human-friendly terminal CLI (`dsearch search` / `dsearch find`) alongside a machine-readable JSON CLI (`dsearch query`) for launchers and scripts.
 
 `dsearch` is a standalone CLI and background watcher:
 - **`dsearch search` (alias `dsearch find`)** for clean, human-readable terminal search with snippets, badges, and highlighting.

@@ -79,6 +79,8 @@ pub struct SyncSummary {
 }
 
 pub fn is_image_extension(path: &Path) -> bool {
+    //TODO i should instead check the header bytes
+    //here instead of using an extension check
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| {
