@@ -107,6 +107,31 @@ export interface SettingsPayload {
   effective_paths: { state_dir: string; models_dir: string; roots: string[] };
 }
 
+export interface IndexerState {
+  running: boolean;
+  pid: number | null;
+  log_path: string;
+}
+
+export interface IndexerResult {
+  status: string;
+  pid?: number;
+  log_path?: string;
+  signal_sent?: boolean;
+}
+
+export async function indexerState(): Promise<IndexerState> {
+  return invoke<IndexerState>("indexer_state");
+}
+
+export async function startIndexer(): Promise<IndexerResult> {
+  return invoke<IndexerResult>("start_indexer");
+}
+
+export async function stopIndexer(): Promise<IndexerResult> {
+  return invoke<IndexerResult>("stop_indexer");
+}
+
 export async function getSettings(): Promise<SettingsPayload> {
   return invoke<SettingsPayload>("get_settings");
 }

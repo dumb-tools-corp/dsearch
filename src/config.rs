@@ -304,8 +304,11 @@ impl Default for IndexingConfig {
 }
 impl Default for PdfIndexingConfig {
     fn default() -> Self {
+        // PDF extraction needs Poppler, which is not part of a stock Windows
+        // install. Keep it opt-in there; an explicit `enabled = true` still
+        // produces an actionable dependency error from `doctor`.
         Self {
-            enabled: true,
+            enabled: cfg!(not(target_os = "windows")),
             ocr_scanned_pages: true,
             page_limit: 500,
         }
@@ -313,8 +316,9 @@ impl Default for PdfIndexingConfig {
 }
 impl Default for NotesIndexingConfig {
     fn default() -> Self {
+        // `scrvn2write` is not available out of the box on Windows.
         Self {
-            enabled: true,
+            enabled: cfg!(not(target_os = "windows")),
             ocr_pages: true,
             page_limit: 200,
             binary: "scrvn2write".into(),
@@ -713,7 +717,14 @@ mod tests {
     fn partial_toml_preserves_unmentioned_defaults() {
         let settings: DsearchSettings = toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
         assert_eq!(settings.search.default_limit, 35);
-        assert!(settings.indexing.pdf.enabled);
+        assert_eq!(
+            settings.indexing.pdf.enabled,
+            cfg!(not(target_os = "windows"))
+        );
+        assert_eq!(
+            settings.indexing.notes.enabled,
+            cfg!(not(target_os = "windows"))
+        );
         assert!(settings.indexing.pdf.ocr_scanned_pages);
         assert!(settings.indexing.images.enabled);
         assert!(settings.indexing.images.ocr);
@@ -742,7 +753,10 @@ mod tests {
     #[test]
     fn notes_and_documents_config_defaults_and_dependency_guard() {
         let mut settings = DsearchSettings::default();
-        assert!(settings.indexing.notes.enabled);
+        assert_eq!(
+            settings.indexing.notes.enabled,
+            cfg!(not(target_os = "windows"))
+        );
         assert!(settings.indexing.notes.ocr_pages);
         assert_eq!(settings.indexing.notes.binary, "scrvn2write");
         assert!(settings.indexing.notes.matches_extension("scrvn"));

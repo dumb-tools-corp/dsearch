@@ -56,6 +56,37 @@ impl Engine {
         &self.cfg.db_path
     }
 
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.cfg.config_path
+    }
+
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.cfg.state_dir
+    }
+
+    pub fn daemon_pid_path(&self) -> &std::path::Path {
+        &self.cfg.daemon_pid_path
+    }
+
+    /// PID of the running indexer, if the pid file points at a live process.
+    pub fn indexer_pid(&self) -> Option<i32> {
+        let raw = std::fs::read_to_string(&self.cfg.daemon_pid_path).ok()?;
+        let pid = raw.trim().parse::<i32>().ok()?;
+        crate::platform::process_alive(pid).then_some(pid)
+    }
+
+    pub fn indexer_running(&self) -> bool {
+        self.indexer_pid().is_some()
+    }
+
+    /// Signal the background indexer to stop. Returns the PID that was signalled.
+    pub fn stop_indexer(&self) -> Option<i32> {
+        let pid = self.indexer_pid()?;
+        let _ = crate::platform::terminate_process(pid);
+        let _ = std::fs::remove_file(&self.cfg.daemon_pid_path);
+        Some(pid)
+    }
+
     /// Effective configuration: file path, settings, and resolved paths.
     pub fn settings_json(&self) -> Value {
         json!({
@@ -161,6 +192,26 @@ mod tests {
 
         let mut engine = Engine::load_from(config_path).unwrap();
         assert!(engine.set_setting("nope.nothing", "1").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_indexer_pid_is_ignored() {
+        let root = temp_dir("stale-pid");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("daemon.pid"), i32::MAX.to_string()).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[paths]\nstate_dir = \"{}\"\n", toml_path(&state)),
+        )
+        .unwrap();
+        let engine = Engine::load_from(config_path).unwrap();
+
+        assert_eq!(engine.indexer_pid(), None);
+        assert!(!engine.indexer_running());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -4,12 +4,16 @@
     describeError,
     formatDate,
     getSettings,
+    indexerState,
     openPath,
     search,
+    startIndexer,
     status,
+    stopIndexer,
     summarizeStatus,
     updateSetting,
     type EngineStatus,
+    type IndexerState,
     type SearchHit,
     type SettingsPayload,
   } from "./lib/api";
@@ -23,6 +27,9 @@
   let semantic = $state(false);
 
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  let indexer = $state<IndexerState | null>(null);
+  let indexerBusy = $state(false);
 
   let showSettings = $state(false);
   let settings = $state<SettingsPayload | null>(null);
@@ -99,6 +106,43 @@
     }
   }
 
+  async function refreshIndexer() {
+    try {
+      indexer = await indexerState();
+    } catch (e) {
+      error = describeError(e);
+    }
+  }
+
+  async function startIndexerIfNeeded() {
+    await refreshIndexer();
+    if (indexer?.running) return;
+    try {
+      await startIndexer();
+    } catch (e) {
+      error = describeError(e);
+    }
+    await refreshIndexer();
+    await refreshStatus();
+  }
+
+  async function toggleIndexer() {
+    indexerBusy = true;
+    try {
+      if (indexer?.running) {
+        await stopIndexer();
+      } else {
+        await startIndexer();
+      }
+      await refreshIndexer();
+      await refreshStatus();
+    } catch (e) {
+      error = describeError(e);
+    } finally {
+      indexerBusy = false;
+    }
+  }
+
   async function openSelected() {
     if (selected?.path) {
       try {
@@ -149,22 +193,31 @@
   const selectedDate = $derived(selected ? formatDate(selected.updated_at) : null);
   const statusText = $derived(summarizeStatus(engineStatus));
 
-  onMount(refreshStatus);
+  onMount(() => {
+    void refreshStatus();
+    void startIndexerIfNeeded();
+  });
 </script>
 
 <main>
   <header>
     <h1>dsearch</h1>
     <div class="header-actions">
-      <label class="semantic">
-        <input type="checkbox" bind:checked={semantic} onchange={runSearch} />
-        semantic
-      </label>
+      {#if !showSettings}
+        <label class="semantic">
+          <input type="checkbox" bind:checked={semantic} onchange={runSearch} />
+          semantic
+        </label>
+      {/if}
       <button onclick={toggleSettings}>
         {showSettings ? "Close settings" : "Settings"}
       </button>
     </div>
   </header>
+
+  {#if error}
+    <p class="error">{error}</p>
+  {/if}
 
   {#if showSettings}
     <section class="settings">
@@ -222,8 +275,7 @@
         <p class="muted">Loading settings…</p>
       {/if}
     </section>
-  {/if}
-
+  {:else}
   <div class="searchbar">
     <!-- svelte-ignore a11y_autofocus -->
     <input
@@ -236,10 +288,6 @@
     />
     {#if busy}<span class="hint">searching…</span>{/if}
   </div>
-
-  {#if error}
-    <p class="error">{error}</p>
-  {/if}
 
   <div class="panes">
     <ul class="results">
@@ -281,12 +329,19 @@
       {/if}
     </section>
   </div>
+  {/if}
 
   <footer>
     <span class="muted">
       {#if hits.length}{hits.length} result{hits.length === 1 ? "" : "s"} · {/if}{statusText}
+      {#if indexer?.running && indexer.pid} · indexer pid {indexer.pid}{/if}
     </span>
-    <button onclick={refreshStatus}>Refresh status</button>
+    <div class="footer-actions">
+      <button onclick={toggleIndexer} disabled={indexerBusy}>
+        {indexer?.running ? "Stop indexer" : "Start indexer"}
+      </button>
+      <button onclick={refreshStatus}>Refresh status</button>
+    </div>
   </footer>
 </main>
 
@@ -333,7 +388,8 @@
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
-    max-height: 45%;
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
   }
 
@@ -476,5 +532,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
+  }
+
+  .footer-actions {
+    display: flex;
+    gap: 0.5rem;
   }
 </style>

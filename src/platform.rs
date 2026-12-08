@@ -65,6 +65,31 @@ pub fn process_alive(pid: i32) -> bool {
     ok != 0 && code == STILL_ACTIVE
 }
 
+/// Ask a process to stop. Unix sends `SIGTERM`; Windows terminates it.
+#[cfg(unix)]
+pub fn terminate_process(pid: i32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, libc::SIGTERM) } == 0
+}
+
+#[cfg(windows)]
+pub fn terminate_process(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if pid <= 0 {
+        return false;
+    }
+    let handle: HANDLE = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid as u32) };
+    if handle.is_null() {
+        return false;
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0
+}
+
 /// Lower CPU and IO priority for the current process. Windows currently only
 /// lowers CPU priority; IO priority is a Phase 3 item.
 #[cfg(unix)]
