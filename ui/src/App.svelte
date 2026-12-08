@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    autostartStatus,
     describeError,
     formatDate,
     getSettings,
@@ -8,6 +9,7 @@
     openPath,
     preview,
     search,
+    setAutostart,
     startIndexer,
     status,
     stopIndexer,
@@ -39,6 +41,8 @@
   let settings = $state<SettingsPayload | null>(null);
   let rootsText = $state("");
   let savedNotice = $state<string | null>(null);
+  let autostart = $state<{ supported: boolean; enabled: boolean } | null>(null);
+  let autostartBusy = $state(false);
 
   async function loadSettings() {
     try {
@@ -76,6 +80,29 @@
     await saveSetting("paths.roots", JSON.stringify(roots));
   }
 
+  async function loadAutostart() {
+    try {
+      autostart = await autostartStatus();
+    } catch {
+      autostart = { supported: false, enabled: false };
+    }
+  }
+
+  async function toggleAutostart(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    autostartBusy = true;
+    try {
+      autostart = await setAutostart(enabled);
+      savedNotice = enabled ? "will start at sign-in" : "sign-in launch disabled";
+      setTimeout(() => (savedNotice = null), 2000);
+    } catch (e) {
+      error = describeError(e);
+      await loadAutostart();
+    } finally {
+      autostartBusy = false;
+    }
+  }
+
   type SettingType = "bool" | "number" | "list" | "text";
 
   interface SettingDef {
@@ -103,6 +130,7 @@
     { group: "Indexing", key: "indexing.notes.ocr_pages", label: "OCR handwritten note pages", type: "bool" },
     { group: "Indexing", key: "indexing.notes.page_limit", label: "Note page limit", type: "number", min: 0 },
     { group: "Indexing", key: "indexing.notes.binary", label: "scrvn2write binary", type: "text" },
+    { group: "Indexing", key: "indexing.notes.extensions", label: "Note extensions (comma separated)", type: "list" },
     { group: "Indexing", key: "indexing.documents.enabled", label: "Index documents and eBooks", type: "bool" },
     { group: "Indexing", key: "indexing.documents.epub", label: "EPUB", type: "bool" },
     { group: "Indexing", key: "indexing.documents.docx", label: "DOCX", type: "bool" },
@@ -113,7 +141,10 @@
     { group: "Indexing", key: "indexing.images.ocr", label: "OCR images", type: "bool" },
     { group: "Indexing", key: "indexing.images.captions", label: "Generate image captions", type: "bool" },
     { group: "Indexing", key: "indexing.images.min_dimension", label: "Minimum image dimension", type: "number", min: 1 },
+    { group: "Indexing", key: "indexing.images.min_file_bytes", label: "Minimum image size (bytes)", type: "number", min: 0 },
+    { group: "Indexing", key: "indexing.images.max_file_bytes", label: "Maximum image size (bytes)", type: "number", min: 0 },
     { group: "Indexing", key: "indexing.images.batch_size", label: "Image batch size", type: "number", min: 1 },
+    { group: "Indexing", key: "indexing.images.excluded_directories", label: "Image excluded directories (comma separated)", type: "list" },
     { group: "Resources", key: "resources.max_workers", label: "Concurrent ML workers", type: "number", min: 1, max: 8 },
     { group: "Resources", key: "resources.max_inference_threads", label: "Maximum inference threads", type: "number", min: 1, max: 32 },
     { group: "Resources", key: "resources.model_idle_timeout_seconds", label: "Unload idle models after (seconds)", type: "number", min: 0 },
@@ -124,6 +155,28 @@
     { group: "Watch", key: "watch.debounce_ms", label: "Debounce (ms)", type: "number", min: 0 },
     { group: "Watch", key: "watch.reconcile_interval_seconds", label: "Reconcile interval (seconds)", type: "number", min: 5 },
     { group: "Watch", key: "watch.poll_interval_ms", label: "Poll interval (ms)", type: "number", min: 10 },
+    { group: "Models", key: "models.inference_threads", label: "Model inference threads", type: "number", min: 1, max: 32 },
+    { group: "Models", key: "models.ocr_printed", label: "Printed OCR model path", type: "text" },
+    { group: "Models", key: "models.ocr_handwriting", label: "Handwriting OCR model path", type: "text" },
+    { group: "Models", key: "models.ocr_formula", label: "Formula OCR model path", type: "text" },
+    { group: "Paths", key: "paths.state_dir", label: "State directory (blank = default)", type: "text" },
+    { group: "Paths", key: "paths.models_dir", label: "Models directory (blank = default)", type: "text" },
+    { group: "Web", key: "web.enabled", label: "Index web pages", type: "bool" },
+    { group: "Web", key: "web.auto_index", label: "Auto-index visited pages", type: "bool" },
+    { group: "Web", key: "web.track_visits", label: "Track visits", type: "bool" },
+    { group: "Web", key: "web.version_pages", label: "Version page snapshots", type: "bool" },
+    { group: "Web", key: "web.save_readable_snapshot", label: "Save readable snapshot", type: "bool" },
+    { group: "Web", key: "web.minimum_text_length", label: "Minimum text length", type: "number", min: 0 },
+    { group: "Web", key: "web.minimum_paragraphs", label: "Minimum paragraphs", type: "number", min: 0 },
+    { group: "Web", key: "web.max_page_size_mb", label: "Maximum page size (MB)", type: "number", min: 0 },
+    { group: "Web", key: "web.allow_domains", label: "Allowed domains (comma separated)", type: "list" },
+    { group: "Web", key: "web.exclude_domains", label: "Excluded domains (comma separated)", type: "list" },
+    { group: "Web", key: "web.exclude_patterns", label: "Excluded URL patterns (comma separated)", type: "list" },
+    { group: "Conversations", key: "conversations.enabled", label: "Index AI conversations", type: "bool" },
+    { group: "Conversations", key: "conversations.index_messages", label: "Index messages", type: "bool" },
+    { group: "Conversations", key: "conversations.index_attachments", label: "Index attachments", type: "bool" },
+    { group: "Conversations", key: "conversations.deduplicate", label: "Deduplicate", type: "bool" },
+    { group: "Conversations", key: "conversations.capture_ai_chats", label: "Capture AI chats", type: "bool" },
   ];
 
   const settingGroups = [...new Set(settingDefs.map((def) => def.group))];
@@ -322,6 +375,7 @@
   onMount(() => {
     void refreshStatus();
     void startIndexerIfNeeded();
+    void loadAutostart();
   });
 </script>
 
@@ -355,6 +409,23 @@
           <textarea bind:value={rootsText} rows="4"></textarea>
         </label>
         <button onclick={saveRoots}>Save roots</button>
+
+        <fieldset class="settings-group">
+          <legend>Startup</legend>
+          <label class="field row">
+            <span>Start dsearch at sign-in</span>
+            <input
+              type="checkbox"
+              checked={autostart?.enabled ?? false}
+              disabled={autostartBusy || autostart?.supported === false}
+              onchange={toggleAutostart}
+            />
+          </label>
+          <p class="meta">
+            Tray icon and global hotkey: Win+Shift+D shows or hides the window.
+            {#if autostart && !autostart.supported}Launch at sign-in is unavailable on this platform.{/if}
+          </p>
+        </fieldset>
 
         {#each settingGroups as group}
           <fieldset class="settings-group">

@@ -1,4 +1,5 @@
 use crate::adapters::ml::rust_ocr::RustOcrProvider;
+#[cfg(not(windows))]
 use crate::adapters::wayland::hyprland::HyprlandDesktop;
 use crate::application::ocr_service::OcrService;
 use crate::config::AppConfig;
@@ -35,6 +36,9 @@ pub enum OcrAction {
 }
 
 pub fn run(args: OcrArgs, cfg: &AppConfig) -> Result<()> {
+    #[cfg(windows)]
+    let desktop = crate::adapters::desktop::WindowsDesktop;
+    #[cfg(not(windows))]
     let desktop = HyprlandDesktop;
     let ocr = RustOcrProvider::new(
         cfg.models_dir.clone(),

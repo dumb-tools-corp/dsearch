@@ -148,6 +148,19 @@ export async function stopIndexer(): Promise<IndexerResult> {
   return invoke<IndexerResult>("stop_indexer");
 }
 
+export interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+}
+
+export async function autostartStatus(): Promise<AutostartStatus> {
+  return invoke<AutostartStatus>("autostart_status");
+}
+
+export async function setAutostart(enabled: boolean): Promise<AutostartStatus> {
+  return invoke<AutostartStatus>("set_autostart", { enabled });
+}
+
 export async function getSettings(): Promise<SettingsPayload> {
   return invoke<SettingsPayload>("get_settings");
 }

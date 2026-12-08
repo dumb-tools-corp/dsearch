@@ -11,7 +11,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
+
+/// Name of the HKCU `Run` value used for the "start at sign-in" toggle.
+const AUTOSTART_VALUE: &str = "dsearch";
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 struct AppState {
     /// `Err` holds the configuration error so the UI can display it instead of
@@ -214,6 +218,120 @@ fn stop_indexer(state: State<'_, AppState>) -> Result<Value, String> {
     }))
 }
 
+#[cfg(windows)]
+fn run_reg(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("reg")
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run reg.exe: {e}"))
+}
+
+#[cfg(windows)]
+fn autostart_enabled(value_name: &str) -> Result<bool, String> {
+    let output = run_reg(&["query", AUTOSTART_KEY, "/v", value_name])?;
+    Ok(output.status.success())
+}
+
+#[cfg(windows)]
+fn apply_autostart(value_name: &str, enabled: bool) -> Result<(), String> {
+    let output = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?;
+        // Quote the path so sign-in launches work from directories with spaces,
+        // and start hidden so sign-in does not steal focus (the tray icon and
+        // global hotkey make the window reachable).
+        let quoted = format!("\"{}\" --hidden", exe.display());
+        run_reg(&[
+            "add",
+            AUTOSTART_KEY,
+            "/v",
+            value_name,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &quoted,
+            "/f",
+        ])?
+    } else {
+        run_reg(&["delete", AUTOSTART_KEY, "/v", value_name, "/f"])?
+    };
+    if !output.status.success() && enabled {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("reg.exe failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// Whether the HKCU `Run` entry is present.
+#[tauri::command]
+fn autostart_status() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        Ok(json!({
+            "supported": true,
+            "enabled": autostart_enabled(AUTOSTART_VALUE)?,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(json!({ "supported": false, "enabled": false }))
+    }
+}
+
+/// Create or remove the HKCU `Run` entry. Uses the `Run` key instead of a
+/// scheduled task so no administrator rights are required.
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        apply_autostart(AUTOSTART_VALUE, enabled)?;
+        Ok(json!({ "supported": true, "enabled": enabled }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("autostart is only implemented on Windows".into())
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // Toggle purely on visibility: the window may be visible but not focused
+    // (e.g. another app is foreground), and the hotkey should still hide it.
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return;
+    }
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// Append a line to `<state_dir>/ui.log`. The GUI subsystem has no console, so
+/// startup problems (tray, hotkey registration) would otherwise be invisible.
+fn ui_log(app: &AppHandle, message: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(guard) = state.engine.lock() else {
+        return;
+    };
+    let Ok(engine) = guard.as_ref() else {
+        return;
+    };
+    let state_dir = engine.state_dir();
+    let _ = std::fs::create_dir_all(state_dir);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state_dir.join("ui.log"))
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 /// Open a result with the platform default handler.
 #[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
@@ -269,13 +387,65 @@ pub fn run_indexer() -> ! {
     }
 }
 
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::with_id(app, "show", "Show / hide", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("dsearch")
+        .tooltip("dsearch")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => toggle_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn register_hotkey(app: &AppHandle) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{
+        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+    };
+
+    let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyD);
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                ui_log(app, "hotkey: Win+Shift+D pressed");
+                toggle_main_window(app);
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let engine = Engine::load();
     let state = AppState {
         engine: Mutex::new(engine),
     };
+    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             search,
@@ -287,8 +457,48 @@ pub fn run() {
             indexer_state,
             start_indexer,
             stop_indexer,
+            autostart_status,
+            set_autostart,
             open_path
         ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            match build_tray(&handle) {
+                Ok(()) => ui_log(&handle, "tray: ready"),
+                Err(error) => ui_log(&handle, &format!("tray unavailable: {error}")),
+            }
+            match register_hotkey(&handle) {
+                Ok(()) => ui_log(&handle, "hotkey: registered Win+Shift+D"),
+                Err(error) => ui_log(&handle, &format!("hotkey unavailable: {error}")),
+            }
+            if start_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            Ok(())
+        });
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running dsearch UI");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{apply_autostart, autostart_enabled};
+
+    #[test]
+    fn autostart_registry_entry_round_trips() {
+        // Use a throwaway value name so the test never touches the real entry.
+        let value = format!("dsearch-test-{}", std::process::id());
+        let _ = apply_autostart(&value, false);
+        assert!(!autostart_enabled(&value).unwrap());
+
+        apply_autostart(&value, true).unwrap();
+        assert!(autostart_enabled(&value).unwrap());
+
+        apply_autostart(&value, false).unwrap();
+        assert!(!autostart_enabled(&value).unwrap());
+    }
 }

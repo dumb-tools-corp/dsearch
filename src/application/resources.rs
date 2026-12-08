@@ -147,11 +147,30 @@ pub fn apply_background_priority(nice_level: i32, ionice_idle: bool) {
     crate::platform::lower_priority(nice_level, ionice_idle);
 }
 
-/// Returns `true` when the machine is running on battery power (Linux sysfs).
+/// Returns `true` when the machine is running on battery power.
+#[cfg(target_os = "linux")]
 pub fn is_on_battery() -> bool {
     is_on_battery_in(Path::new("/sys/class/power_supply"))
 }
 
+#[cfg(windows)]
+pub fn is_on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    // `ACLineStatus`: 0 = offline (battery), 1 = online, 255 = unknown.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return false;
+    }
+    status.ACLineStatus == 0
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn is_on_battery() -> bool {
+    false
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn is_on_battery_in(base: &Path) -> bool {
     let Ok(entries) = fs::read_dir(base) else {
         return false;
@@ -185,7 +204,8 @@ fn is_on_battery_in(base: &Path) -> bool {
     !saw_mains_online && saw_discharging_battery
 }
 
-/// 1-minute system load average divided by logical CPU cores.
+/// 1-minute system load average divided by logical CPU cores (Linux).
+#[cfg(target_os = "linux")]
 pub fn current_load_per_core() -> Option<f64> {
     let raw = fs::read_to_string("/proc/loadavg").ok()?;
     let load_1m = raw.split_whitespace().next()?.parse::<f64>().ok()?;
@@ -194,6 +214,73 @@ pub fn current_load_per_core() -> Option<f64> {
         .unwrap_or(1)
         .max(1) as f64;
     Some((load_1m / cores * 100.0).round() / 100.0)
+}
+
+/// Overall CPU utilisation in the last sampling window (Windows). `GetSystemTimes`
+/// only reports cumulative counters, so the value is derived from the delta
+/// between two calls. Calls closer together than the sampling window reuse the
+/// previous result to keep per-file indexing loops cheap.
+#[cfg(windows)]
+pub fn current_load_per_core() -> Option<f64> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    const SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+
+    struct Sample {
+        at: Instant,
+        idle: u64,
+        total: u64,
+    }
+
+    static LAST: OnceLock<Mutex<Option<(Sample, Option<f64>)>>> = OnceLock::new();
+
+    fn counter_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    let mut idle = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = idle;
+    let mut user = idle;
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let sample = Sample {
+        at: Instant::now(),
+        idle: counter_to_u64(idle),
+        // Kernel time already includes idle time.
+        total: counter_to_u64(kernel) + counter_to_u64(user),
+    };
+
+    let state = LAST.get_or_init(|| Mutex::new(None));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((previous, cached)) = guard.as_ref() else {
+        *guard = Some((sample, None));
+        return None;
+    };
+    if sample.at.saturating_duration_since(previous.at) < SAMPLE_WINDOW {
+        return *cached;
+    }
+
+    let idle_delta = sample.idle.saturating_sub(previous.idle) as f64;
+    let total_delta = sample.total.saturating_sub(previous.total) as f64;
+    let load = if total_delta > 0.0 {
+        Some(((total_delta - idle_delta) / total_delta).clamp(0.0, 1.0))
+    } else {
+        *cached
+    };
+    *guard = Some((sample, load));
+    load
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn current_load_per_core() -> Option<f64> {
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

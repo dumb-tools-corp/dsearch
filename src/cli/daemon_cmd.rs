@@ -1,5 +1,8 @@
 #[cfg(target_os = "linux")]
 use crate::adapters::fs::inotify::LinuxInotifyWatcher;
+#[cfg(not(target_os = "linux"))]
+use crate::adapters::fs::notify_watcher::NotifyWatcher;
+#[cfg(not(target_os = "linux"))]
 use crate::adapters::fs::poll::PollingWatcher;
 use crate::adapters::fs::scanner::WalkDirScanner;
 use crate::adapters::fs::text_extract::CompositeTextExtractor;
@@ -63,12 +66,23 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
         cfg.settings.search.scan_max_depth,
     )?);
     #[cfg(not(target_os = "linux"))]
-    let mut watcher: Box<dyn FsWatcher> = Box::new(PollingWatcher::new(
+    let mut watcher: Box<dyn FsWatcher> = match NotifyWatcher::new(
         cfg.search_roots.clone(),
         cfg.settings.search.excluded_directories.clone(),
         cfg.settings.search.include_hidden,
         cfg.settings.search.scan_max_depth,
-    ));
+    ) {
+        Ok(watcher) => Box::new(watcher),
+        Err(error) => {
+            eprintln!("native filesystem watcher unavailable ({error}); falling back to polling");
+            Box::new(PollingWatcher::new(
+                cfg.search_roots.clone(),
+                cfg.settings.search.excluded_directories.clone(),
+                cfg.settings.search.include_hidden,
+                cfg.settings.search.scan_max_depth,
+            ))
+        }
+    };
     let mut daemon = WatcherService::new(
         cfg,
         &repo,

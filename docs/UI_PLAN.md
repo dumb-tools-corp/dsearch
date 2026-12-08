@@ -25,7 +25,7 @@ Branch: `feature/windows-tauri-ui`
 - [x] Paths use the `dirs` crate (config, state, models, home)
 - [x] `doctor` skips the inotify check outside Linux
 - [x] `cargo check --all-targets` passes on Windows
-- [x] `cargo test --all-targets` on Windows (47/47 pass)
+- [x] `cargo test --all-targets` on Windows (60/60 pass)
 - [x] Split `src/lib.rs` (engine library) from `src/main.rs` (thin CLI)
 - [x] `windows-latest` job in `.github/workflows/ci.yml`
 - [ ] Linux build and tests still pass (needs a Linux machine or WSL)
@@ -47,29 +47,31 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [x] Settings view: roots, default limit, embeddings, battery pause
 - [x] `preview` command (text previews, image and PDF/note page thumbnails)
 - [x] Settings view for exclusions and resource limits (grouped form over all writable keys)
-- [ ] Global hotkey + tray icon
+- [x] Global hotkey (Win+Shift+D toggles the window) + tray icon (show/hide, quit)
 
 ### Phase 3: Windows parity
-- [ ] Native watcher (`notify` crate / `ReadDirectoryChangesW`) behind `FsWatcher`
-- [ ] Power status and CPU load guards (`GetSystemPowerStatus`, CPU sampling)
-- [ ] Desktop integration: hotkey, notifications, clipboard, open with default app
+- [x] Native watcher (`notify` crate / `ReadDirectoryChangesW`) behind `FsWatcher`, with the polling watcher as a fallback
+- [x] Power status and CPU load guards (`GetSystemPowerStatus`, `GetSystemTimes` sampling)
+- [x] Desktop integration: Windows clipboard image/text, balloon notifications, focus-and-paste, open with default app
 - [ ] Windows theme detection (or drop for first release)
 - [ ] Windows file identity without opening each file (currently `file_identity` opens the file on Windows; this slows large scans)
 
 ### Phase 4: Background indexing
 - [x] The desktop app starts and stops the indexer (`dsearch-ui.exe indexer`)
-- [ ] "Run indexer at sign-in" toggle creating or removing a scheduled task (no admin rights)
-- [ ] UI reads indexer status over a named pipe
+- [x] "Start dsearch at sign-in" toggle using the HKCU `Run` key (no admin rights)
+- [ ] UI reads indexer status over a named pipe (currently re-reads `daemon.pid`/`daemon-state.json` on demand)
 - [ ] OneDrive placeholder detection before the first full index
 
 ### Phase 5: Packaging
-- [ ] Tauri NSIS installer
-- [ ] Uninstall asks whether to keep or delete index and models
+- [x] Tauri NSIS installer (and MSI) produced by `npm run tauri build`
+- [x] NSIS hooks stop the app and its detached indexer before install, so an
+      upgrade can replace the executable
+- [x] Uninstall asks whether to keep or delete index, config and models
 - [ ] Code signing
 
 ### Phase 6: Testing
-- [ ] Unit tests for library and Tauri commands
-- [ ] Windows CI
+- [x] Unit tests for the library (60) and the autostart Tauri command
+- [x] Windows CI
 - [ ] Manual laptop test: sleep/resume, battery, OneDrive folder, first full index
 
 ## Fixes from the first UI review
@@ -85,10 +87,13 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - The status footer dumped raw JSON. It now shows a one-line summary
   (indexed files, daemon state, pause reason, queues).
 
-## Known limitations of the current Phase 1 work
+## Known limitations
 
-- The polling watcher re-walks the configured roots every 30 seconds. This is acceptable for a first build but should be replaced in Phase 3.
-- Polling reports renames as delete plus create.
+- The polling watcher (fallback only; used if the native watcher cannot start) re-walks the configured roots every 30 seconds and reports renames as delete plus create.
 - `resolve_executable` on Windows tries `<name>` and `<name>.exe` in each `PATH` directory.
-- Windows still uses `HyprlandDesktop` for OCR clipboard and notification actions. These calls will fail at runtime until Phase 3.
-- Battery detection and CPU load guards are inactive on Windows until Phase 3.
+- Windows notifications use a short-lived `NotifyIcon` balloon rather than a WinRT toast, so they do not appear in the Action Center.
+- The CPU guard on Windows samples overall machine utilisation, not a 1-minute load average; the first sample after startup returns `None` until a second sample is available.
+- OCR "focus and paste" targets a numeric window handle or a window title; the UI does not yet capture the previously focused window.
+- `cargo fmt --check` still reports diffs in six files that were already
+  unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
+  `query_service.rs`, `ranker.rs`, `search_cmd.rs`). Those are untouched here.

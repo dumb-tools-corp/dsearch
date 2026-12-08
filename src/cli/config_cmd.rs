@@ -53,8 +53,22 @@ pub(crate) fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) 
         };
     }
     match key {
-        "paths.state_dir" => settings.paths.state_dir = Some(PathBuf::from(value)),
-        "paths.models_dir" => settings.paths.models_dir = Some(PathBuf::from(value)),
+        "paths.state_dir" => {
+            let value = value.trim();
+            settings.paths.state_dir = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        "paths.models_dir" => {
+            let value = value.trim();
+            settings.paths.models_dir = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
         "paths.roots" => {
             settings.paths.roots = parse_list(value)?.into_iter().map(PathBuf::from).collect()
         }

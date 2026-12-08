@@ -31,7 +31,7 @@ pub enum Commands {
     Query(query_cmd::QueryArgs),
     /// Manage the sparse TF-IDF + FTS5 + OCR + embedding index
     Index(index_cmd::IndexArgs),
-    /// Run real-time Linux inotify file watcher & incremental indexer
+    /// Run the real-time file watcher & incremental indexer
     Daemon(daemon_cmd::DaemonArgs),
     /// OCR a clipboard image or file (supports `--math` LaTeX)
     Ocr(ocr_cmd::OcrArgs),
