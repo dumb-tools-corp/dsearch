@@ -980,6 +980,7 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "dirs",
  "fastembed",
  "ffai-argus",
  "ffai-core",
@@ -995,6 +996,7 @@ dependencies = [
  "toml",
  "url",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip 2.6.1",
 ]
 

@@ -210,6 +210,14 @@ fn expand_home(path: &Path, home: &Path) -> PathBuf {
     }
 }
 
+fn default_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(env::temp_dir)
+}
+
+fn local_data_dir(home: &Path) -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share"))
+}
+
 fn default_roots(home: &Path) -> Vec<PathBuf> {
     ["Documents", "Downloads", "Pictures", "Videos", "Projects"]
         .iter()
@@ -219,9 +227,7 @@ fn default_roots(home: &Path) -> Vec<PathBuf> {
 
 impl Default for DsearchSettings {
     fn default() -> Self {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         Self {
             paths: PathsConfig {
                 state_dir: None,
@@ -241,9 +247,7 @@ impl Default for DsearchSettings {
 
 impl Default for PathsConfig {
     fn default() -> Self {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         Self {
             state_dir: None,
             models_dir: None,
@@ -431,17 +435,14 @@ impl Default for ConversationConfig {
 
 impl AppConfig {
     pub fn load() -> std::result::Result<Self, String> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         let config_path = env::var_os("DSEARCH_CONFIG")
             .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch/config.toml"))
-            })
-            .unwrap_or_else(|| home.join(".config/dsearch/config.toml"));
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("dsearch/config.toml")
+            });
 
         let mut settings = if config_path.is_file() {
             let raw = fs::read_to_string(&config_path)
@@ -564,23 +565,17 @@ impl AppConfig {
             .state_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .or_else(|| {
-                env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch"))
-            })
-            .unwrap_or_else(|| home.join(".local/state/dsearch"));
+            .unwrap_or_else(|| {
+                dirs::state_dir()
+                    .unwrap_or_else(|| local_data_dir(&home).join("state"))
+                    .join("dsearch")
+            });
         let models_dir = settings
             .paths
             .models_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .or_else(|| {
-                env::var_os("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch/models"))
-            })
-            .unwrap_or_else(|| home.join(".local/share/dsearch/models"));
+            .unwrap_or_else(|| local_data_dir(&home).join("dsearch/models"));
 
         Ok(Self {
             config_path,
@@ -676,7 +671,7 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
         }
     };
     let candidate = PathBuf::from(trimmed);
-    if trimmed.contains('/') {
+    if trimmed.contains('/') || trimmed.contains('\\') {
         return is_exec(&candidate).then_some(candidate);
     }
     if let Some(paths) = env::var_os("PATH") {
@@ -685,9 +680,15 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
             if is_exec(&full) {
                 return Some(full);
             }
+            if cfg!(windows) {
+                let exe = dir.join(format!("{trimmed}.exe"));
+                if is_exec(&exe) {
+                    return Some(exe);
+                }
+            }
         }
     }
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = dirs::home_dir() {
         let local = home.join(".local/bin").join(trimmed);
         if is_exec(&local) {
             return Some(local);
@@ -702,8 +703,7 @@ mod tests {
 
     #[test]
     fn partial_toml_preserves_unmentioned_defaults() {
-        let settings: DsearchSettings =
-            toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
+        let settings: DsearchSettings = toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
         assert_eq!(settings.search.default_limit, 35);
         assert!(settings.indexing.pdf.enabled);
         assert!(settings.indexing.pdf.ocr_scanned_pages);

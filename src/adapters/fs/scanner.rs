@@ -1,7 +1,6 @@
 use crate::domain::document::FileEntry;
 use crate::ports::extractor::FileScanner;
 use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
@@ -85,13 +84,14 @@ impl FileScanner for WalkDirScanner {
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
                     .unwrap_or(0);
+                let (dev, ino) = crate::platform::file_identity(entry.path(), &meta);
                 found.push(FileEntry {
                     path: entry.into_path(),
                     mtime,
                     size: if is_dir { 0 } else { meta.len() },
                     is_dir,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
+                    dev,
+                    ino,
                 });
                 if found.len() >= max_results {
                     return found;

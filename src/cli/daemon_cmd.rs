@@ -1,4 +1,6 @@
+#[cfg(target_os = "linux")]
 use crate::adapters::fs::inotify::LinuxInotifyWatcher;
+use crate::adapters::fs::poll::PollingWatcher;
 use crate::adapters::fs::scanner::WalkDirScanner;
 use crate::adapters::fs::text_extract::CompositeTextExtractor;
 use crate::adapters::ml::embeddings::FastEmbedProvider;
@@ -8,6 +10,7 @@ use crate::application::sync_service::SyncService;
 use crate::application::watcher_service::WatcherService;
 use crate::config::AppConfig;
 use crate::error::Result;
+use crate::ports::watcher::FsWatcher;
 use clap::Args;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -52,17 +55,25 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
         idle_timeout,
     );
     let sync_service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &ml, &embeddings);
-    let mut watcher = LinuxInotifyWatcher::new(
+    #[cfg(target_os = "linux")]
+    let mut watcher: Box<dyn FsWatcher> = Box::new(LinuxInotifyWatcher::new(
         cfg.search_roots.clone(),
         cfg.settings.search.excluded_directories.clone(),
         cfg.settings.search.include_hidden,
         cfg.settings.search.scan_max_depth,
-    )?;
+    )?);
+    #[cfg(not(target_os = "linux"))]
+    let mut watcher: Box<dyn FsWatcher> = Box::new(PollingWatcher::new(
+        cfg.search_roots.clone(),
+        cfg.settings.search.excluded_directories.clone(),
+        cfg.settings.search.include_hidden,
+        cfg.settings.search.scan_max_depth,
+    ));
     let mut daemon = WatcherService::new(
         cfg,
         &repo,
         &sync_service,
-        &mut watcher,
+        watcher.as_mut(),
         !args.no_images && cfg.settings.indexing.images.enabled,
     );
     daemon.serve_forever(running)

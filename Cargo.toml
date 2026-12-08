@@ -14,6 +14,7 @@ chrono = { version = "0.4", features = ["clock"] }
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
+dirs = "6"
 libc = "0.2"
 quick-xml = "0.37"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -32,6 +33,14 @@ fastembed = "7.7.1"
 ffai-argus = { version = "0.7", optional = true }
 ffai-core = { version = "0.8", optional = true }
 ffai-media = { version = "0.6", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [features]
 default = []

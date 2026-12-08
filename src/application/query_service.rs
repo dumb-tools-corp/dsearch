@@ -295,12 +295,14 @@ pub fn unified_search(
                     || crate::adapters::fs::text_extract::is_note_document_path(p)
                     || crate::adapters::fs::text_extract::is_office_document_path(p)
                 {
-                    if let Some(preview) = crate::adapters::fs::text_extract::render_document_preview(
-                        p,
-                        hit.page,
-                        &cfg.state_dir,
-                        note_bin,
-                    ) {
+                    if let Some(preview) =
+                        crate::adapters::fs::text_extract::render_document_preview(
+                            p,
+                            hit.page,
+                            &cfg.state_dir,
+                            note_bin,
+                        )
+                    {
                         hit.preview = preview;
                     }
                 }

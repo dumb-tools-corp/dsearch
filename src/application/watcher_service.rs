@@ -1,4 +1,3 @@
-use crate::adapters::fs::inotify::{FsChangeEvent, LinuxInotifyWatcher};
 use crate::application::resources::{
     apply_background_priority, emit_daemon_event, unix_now, write_daemon_state, DaemonRuntimeState,
 };
@@ -6,6 +5,7 @@ use crate::application::sync_service::{rewrite_compat_from_db, trim_process_heap
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::ports::repository::IndexRepository;
+use crate::ports::watcher::{FsChangeEvent, FsWatcher};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ pub struct WatcherService<'a> {
     cfg: &'a AppConfig,
     repo: &'a dyn IndexRepository,
     sync_service: &'a SyncService<'a>,
-    watcher: &'a mut LinuxInotifyWatcher,
+    watcher: &'a mut dyn FsWatcher,
     spawn_images: bool,
 }
 
@@ -26,7 +26,7 @@ impl<'a> WatcherService<'a> {
         cfg: &'a AppConfig,
         repo: &'a dyn IndexRepository,
         sync_service: &'a SyncService<'a>,
-        watcher: &'a mut LinuxInotifyWatcher,
+        watcher: &'a mut dyn FsWatcher,
         spawn_images: bool,
     ) -> Self {
         Self {

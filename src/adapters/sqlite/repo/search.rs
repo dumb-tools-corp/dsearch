@@ -784,10 +784,7 @@ mod tests {
 
     #[test]
     fn trigram_search_matches_messy_handwriting_ocr_typos() {
-        let dir = std::env::temp_dir().join(format!(
-            "dsearch-trigram-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("dsearch-trigram-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("index.db");
@@ -840,7 +837,11 @@ mod tests {
         );
 
         let hits2 = repo.search("polar integral", 10, "content").unwrap();
-        assert_eq!(hits2.len(), 1, "expected trigram match for 'polor Integrelk'");
+        assert_eq!(
+            hits2.len(),
+            1,
+            "expected trigram match for 'polor Integrelk'"
+        );
         assert_eq!(hits2[0].page, Some(2));
         let _ = std::fs::remove_dir_all(&dir);
     }

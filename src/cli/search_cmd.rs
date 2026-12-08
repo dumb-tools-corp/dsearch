@@ -52,9 +52,8 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
         .unwrap_or(cfg.settings.search.default_limit)
         .clamp(1, 100);
     let semantic = !args.no_semantic && (args.semantic || cfg.settings.indexing.embeddings_enabled);
-    let color = !args.no_color
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::io::stdout().is_terminal();
+    let color =
+        !args.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
 
     if let Some(image_path) = args.image.as_deref() {
         if args.query.is_some() {
@@ -195,7 +194,10 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
     let highlight_terms: Vec<String> = parsed
         .text
         .split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
         .filter(|t| t.chars().count() >= 2)
         .collect();
 

@@ -257,7 +257,11 @@ pub fn inspect_passage_and_phrase(
                         .iter()
                         .map(|lt| fuzzy_token_similarity(qt, lt))
                         .fold(0.0_f64, f64::max);
-                    if sim >= thresh { sim } else { 0.0 }
+                    if sim >= thresh {
+                        sim
+                    } else {
+                        0.0
+                    }
                 })
                 .sum();
             if score > best_fuzzy {
@@ -399,16 +403,32 @@ mod tests {
     #[test]
     fn best_pdf_page_falls_back_to_fuzzy_handwriting_ocr_matches() {
         let pages = vec![
-            (1, "Cover sheet for physics lecture".to_string(), String::new()),
-            (2, "Definition of Entopy and spontaneous heat flow".to_string(), String::new()),
-            (3, "Double Integrelk in polor coordinates".to_string(), String::new()),
+            (
+                1,
+                "Cover sheet for physics lecture".to_string(),
+                String::new(),
+            ),
+            (
+                2,
+                "Definition of Entopy and spontaneous heat flow".to_string(),
+                String::new(),
+            ),
+            (
+                3,
+                "Double Integrelk in polor coordinates".to_string(),
+                String::new(),
+            ),
         ];
         assert_eq!(
             best_pdf_page(&pages, "entropy", &["entropy".into()]),
             Some(1)
         );
         assert_eq!(
-            best_pdf_page(&pages, "polar integral", &["polar".into(), "integral".into()]),
+            best_pdf_page(
+                &pages,
+                "polar integral",
+                &["polar".into(), "integral".into()]
+            ),
             Some(2)
         );
     }

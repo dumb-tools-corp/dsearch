@@ -112,10 +112,7 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
                 "DELETE FROM content_hashes WHERE lower(path) LIKE ?1",
                 [pat],
             );
-            let _ = conn.execute(
-                "DELETE FROM model_jobs WHERE lower(path) LIKE ?1",
-                [pat],
-            );
+            let _ = conn.execute("DELETE FROM model_jobs WHERE lower(path) LIKE ?1", [pat]);
         }
     }
     // One-time v8 -> v9 upgrade: backfill the trigram index for typo-tolerant
@@ -136,10 +133,7 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
                 "DELETE FROM content_hashes WHERE lower(path) LIKE ?1",
                 [pat],
             );
-            let _ = conn.execute(
-                "DELETE FROM model_jobs WHERE lower(path) LIKE ?1",
-                [pat],
-            );
+            let _ = conn.execute("DELETE FROM model_jobs WHERE lower(path) LIKE ?1", [pat]);
         }
     }
     Ok(())

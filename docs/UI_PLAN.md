@@ -1,0 +1,72 @@
+# Windows and Tauri UI plan
+
+Branch: `feature/windows-tauri-ui`
+
+## Decisions
+
+- Desktop UI: Tauri 2. Frontend framework is still open (Svelte + Vite recommended).
+- The Tauri Rust side calls `dsearch` as a library crate, so search runs in-process. No HTTP server is needed for the desktop app.
+- Background indexing: scheduled task at logon first. A Windows service is a later option.
+- Single writer: only the indexer writes the SQLite index. The UI reads.
+- Index and model data follow platform conventions through the `dirs` crate. On Linux they resolve to the same paths as before.
+
+## Phases
+
+### Phase 0: Prerequisites
+- [x] Rust MSVC toolchain, Cargo, Node 25 present
+- [x] ML dependencies build on Windows (`ort`/ONNX Runtime, `fastembed`, `texo-ocr`, `pure-onnx-ocr`, bundled SQLite)
+- [ ] Confirm `scrvn2write` and Poppler availability on Windows (handwritten notes and PDFs are disabled on Windows until then)
+
+### Phase 1: Backend preparation
+- [x] Platform helpers in `src/platform.rs` (file identity, process liveness, priority, detached child processes, RSS)
+- [x] `FsWatcher` trait and `FsChangeEvent` in `src/ports/watcher.rs`
+- [x] Polling watcher (`src/adapters/fs/poll.rs`) for non-Linux platforms
+- [x] Linux inotify watcher gated to Linux
+- [x] Paths use the `dirs` crate (config, state, models, home)
+- [x] `doctor` skips the inotify check outside Linux
+- [x] `cargo check --all-targets` passes on Windows
+- [x] `cargo test --all-targets` on Windows (47/47 pass)
+- [x] Split `src/lib.rs` (engine library) from `src/main.rs` (thin CLI)
+- [x] `windows-latest` job in `.github/workflows/ci.yml`
+- [ ] Linux build and tests still pass (needs a Linux machine or WSL)
+
+Note: `cargo fmt --check` still reports diffs in six files that were already
+unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
+`query_service.rs`, `ranker.rs`, `search_cmd.rs`). Those are untouched here.
+
+### Phase 2: Tauri app scaffold
+- [ ] Tauri 2 project in `ui/`
+- [ ] Commands: `search`, `preview`, `open_file`, `get_status`, `get_settings`, `update_settings`
+- [ ] Search view with filters, results, preview
+- [ ] Settings view for roots, exclusions, resource limits
+- [ ] Status view for index size, queue, and pause state
+
+### Phase 3: Windows parity
+- [ ] Native watcher (`notify` crate / `ReadDirectoryChangesW`) behind `FsWatcher`
+- [ ] Power status and CPU load guards (`GetSystemPowerStatus`, CPU sampling)
+- [ ] Desktop integration: hotkey, notifications, clipboard, open with default app
+- [ ] Windows theme detection (or drop for first release)
+- [ ] Windows file identity without opening each file (currently `file_identity` opens the file on Windows; this slows large scans)
+
+### Phase 4: Background indexing
+- [ ] "Run indexer at sign-in" toggle creating or removing a scheduled task (no admin rights)
+- [ ] UI reads indexer status over a named pipe
+- [ ] OneDrive placeholder detection before the first full index
+
+### Phase 5: Packaging
+- [ ] Tauri NSIS installer
+- [ ] Uninstall asks whether to keep or delete index and models
+- [ ] Code signing
+
+### Phase 6: Testing
+- [ ] Unit tests for library and Tauri commands
+- [ ] Windows CI
+- [ ] Manual laptop test: sleep/resume, battery, OneDrive folder, first full index
+
+## Known limitations of the current Phase 1 work
+
+- The polling watcher re-walks the configured roots every 30 seconds. This is acceptable for a first build but should be replaced in Phase 3.
+- Polling reports renames as delete plus create.
+- `resolve_executable` on Windows tries `<name>` and `<name>.exe` in each `PATH` directory.
+- Windows still uses `HyprlandDesktop` for OCR clipboard and notification actions. These calls will fail at runtime until Phase 3.
+- Battery detection and CPU load guards are inactive on Windows until Phase 3.

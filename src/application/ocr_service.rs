@@ -4,7 +4,7 @@ use crate::ports::desktop::DesktopEnvironment;
 use crate::ports::extractor::OcrProvider;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct OcrService<'a> {
@@ -34,12 +34,14 @@ impl<'a> OcrService<'a> {
                 .notify("OCR Failed", "No clipboard ID provided.", "critical");
             return Err(DsearchError::InvalidInput("empty clip_id".into()));
         }
-        let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let tmp_img = Path::new(&runtime_dir).join(format!("qs_ocr_{clip_id}_{ms}.png"));
+        let tmp_img = runtime_dir.join(format!("qs_ocr_{clip_id}_{ms}.png"));
         let res = (|| -> Result<()> {
             self.desktop.decode_clipboard_image(clip_id, &tmp_img)?;
             process(&tmp_img)

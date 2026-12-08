@@ -144,20 +144,7 @@ impl WorkerThrottle {
 /// into the Linux `IDLE` IO scheduling class (`ionice -c 3`). Failures are
 /// ignored because unprivileged containers or kernels may restrict `ioprio_set`.
 pub fn apply_background_priority(nice_level: i32, ionice_idle: bool) {
-    let clamped_nice = nice_level.clamp(0, 19);
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, clamped_nice);
-    }
-    #[cfg(target_os = "linux")]
-    if ionice_idle {
-        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
-        const IOPRIO_CLASS_IDLE: libc::c_int = 3;
-        const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
-        let ioprio = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
-        unsafe {
-            libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
-        }
-    }
+    crate::platform::lower_priority(nice_level, ionice_idle);
 }
 
 /// Returns `true` when the machine is running on battery power (Linux sysfs).
@@ -270,7 +257,7 @@ fn evaluate_pause_inputs(
 }
 
 pub fn is_pid_alive(pid: i32) -> bool {
-    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    crate::platform::process_alive(pid)
 }
 
 pub fn unix_now() -> u64 {

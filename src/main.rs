@@ -1,14 +1,6 @@
-mod adapters;
-mod application;
-mod cli;
-mod config;
-mod domain;
-mod error;
-mod ports;
-
 use clap::Parser;
-use cli::Cli;
-use config::AppConfig;
+use dsearch::cli::{self, Cli};
+use dsearch::config::AppConfig;
 use serde_json::json;
 use std::process;
 
