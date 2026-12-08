@@ -71,6 +71,19 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [ ] Windows CI
 - [ ] Manual laptop test: sleep/resume, battery, OneDrive folder, first full index
 
+## Fixes from the first UI review
+
+- `after:` filters compared second-scale dates against nanosecond file mtimes and
+  therefore never filtered anything. `mtime_seconds()` now normalises at every
+  call site; `UnifiedSearchHit::updated_at` is seconds.
+- Result snippets started with the filename because the snippet window was taken
+  from `title + body`. Snippets are now extracted from the body only; the title
+  is still used for phrase detection.
+- The preview pane rendered "Invalid Date" for missing/invalid timestamps.
+  `formatDate()` now returns `null` instead of an invalid date.
+- The status footer dumped raw JSON. It now shows a one-line summary
+  (indexed files, daemon state, pause reason, queues).
+
 ## Known limitations of the current Phase 1 work
 
 - The polling watcher re-walks the configured roots every 30 seconds. This is acceptable for a first build but should be replaced in Phase 3.

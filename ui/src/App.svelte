@@ -2,10 +2,12 @@
   import { onMount } from "svelte";
   import {
     describeError,
+    formatDate,
     getSettings,
     openPath,
     search,
     status,
+    summarizeStatus,
     updateSetting,
     type EngineStatus,
     type SearchHit,
@@ -107,17 +109,45 @@
     }
   }
 
+  function moveSelection(delta: number) {
+    if (!hits.length) return;
+    const current = selected
+      ? hits.findIndex((h) => h.id === selected!.id && h.path === selected!.path)
+      : -1;
+    const next = Math.min(Math.max(current + delta, 0), hits.length - 1);
+    selected = hits[next];
+  }
+
   function onKeydown(event: KeyboardEvent) {
-    if (event.key === "Enter") {
-      clearTimeout(searchTimer);
-      void runSearch();
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveSelection(1);
+      return;
     }
-    if (event.key === "Escape") {
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveSelection(-1);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      clearTimeout(searchTimer);
+      if (selected) {
+        void openSelected();
+      } else {
+        void runSearch();
+      }
+    }
+    if (event.key === "Escape" && query) {
       query = "";
       hits = [];
       selected = null;
+      void runSearch();
     }
   }
+
+  const selectedDate = $derived(selected ? formatDate(selected.updated_at) : null);
+  const statusText = $derived(summarizeStatus(engineStatus));
 
   onMount(refreshStatus);
 </script>
@@ -242,7 +272,7 @@
         <p class="meta">
           {selected.kind}
           {#if selected.page} · page {selected.page}{/if}
-          {#if selected.updated_at} · updated {new Date(selected.updated_at * 1000).toLocaleDateString()}{/if}
+          {#if selectedDate} · updated {selectedDate}{/if}
         </p>
         {#if selected.snippet}<p class="snippet">{selected.snippet}</p>{/if}
         <button onclick={openSelected}>Open</button>
@@ -253,9 +283,9 @@
   </div>
 
   <footer>
-    {#if engineStatus}
-      <span class="muted">status: {JSON.stringify(engineStatus).slice(0, 120)}</span>
-    {/if}
+    <span class="muted">
+      {#if hits.length}{hits.length} result{hits.length === 1 ? "" : "s"} · {/if}{statusText}
+    </span>
     <button onclick={refreshStatus}>Refresh status</button>
   </footer>
 </main>

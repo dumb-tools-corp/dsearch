@@ -4,7 +4,7 @@ use crate::application::query_service::{
     format_hit_plain, unified_search, QueryService, UnifiedSearchHit,
 };
 use crate::config::AppConfig;
-use crate::domain::search::filters::ParsedQuery;
+use crate::domain::search::filters::{mtime_seconds, ParsedQuery};
 use crate::domain::search::ranker::{collapse_whitespace, format_score_explanation};
 use crate::error::{DsearchError, Result};
 use clap::Args;
@@ -112,7 +112,7 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
                 url: None,
                 page: h.page,
                 line: h.line,
-                updated_at: h.mtime,
+                updated_at: h.mtime.map(mtime_seconds),
                 size: h.size,
                 is_dir: h.is_dir,
                 preview: h.preview,
@@ -171,7 +171,7 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
                 url: None,
                 page: h.page,
                 line: h.line,
-                updated_at: h.mtime,
+                updated_at: h.mtime.map(mtime_seconds),
                 size: h.size,
                 is_dir: h.is_dir,
                 preview: h.preview,

@@ -220,6 +220,13 @@ impl ParsedQuery {
 }
 
 /// Parses `YYYY-MM`, `YYYY-MM-DD`, or `YYYY` into (unix_timestamp, "YYYY-MM-DD").
+/// File `mtime` values are stored in nanoseconds, while `after:` filters and
+/// knowledge timestamps are in whole seconds. Callers must normalise before
+/// comparing the two.
+pub fn mtime_seconds(mtime: i64) -> i64 {
+    mtime.div_euclid(1_000_000_000)
+}
+
 pub fn parse_after_value(raw: &str) -> Option<(i64, String)> {
     let parts: Vec<&str> = raw.split('-').collect();
     let date = match parts.as_slice() {
@@ -264,6 +271,17 @@ mod tests {
         assert!(q2.matches_file("/home/u/paper.docx", "doc", None));
         assert!(q2.matches_file("/home/u/note.scrvn", "doc", None));
         assert!(!q2.matches_file("/home/u/photo.png", "image", None));
+    }
+
+    #[test]
+    fn after_filter_compares_seconds_against_nanosecond_file_mtimes() {
+        let q = ParsedQuery::parse("after:2026-01");
+        let jan = parse_after_value("2026-01").unwrap().0;
+        let before = (jan - 3600) * 1_000_000_000;
+        let after = (jan + 3600) * 1_000_000_000;
+
+        assert!(!q.matches_file("/u/a.md", "doc", Some(mtime_seconds(before))));
+        assert!(q.matches_file("/u/a.md", "doc", Some(mtime_seconds(after))));
     }
 
     #[test]

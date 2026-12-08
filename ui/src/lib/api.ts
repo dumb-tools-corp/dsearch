@@ -18,7 +18,65 @@ export interface SearchHit {
 }
 
 export interface EngineStatus {
-  [key: string]: unknown;
+  daemon?: {
+    running?: boolean;
+    healthy?: boolean;
+    pid?: number | null;
+    uptime_seconds?: number | null;
+  };
+  queues?: {
+    indexed_files?: number;
+    ocr_queued?: number;
+    ocr_processing?: number;
+    ocr_failed?: number;
+    pdf_queued?: number;
+    pdf_processing?: number;
+    embedding_pending?: number;
+    image_sync_running?: boolean;
+    active_workers?: number;
+    max_workers?: number;
+  };
+  pause?: {
+    paused?: boolean;
+    reason?: string | null;
+    on_battery?: boolean;
+  };
+}
+
+/** Human-readable one-line summary of the engine status. */
+export function summarizeStatus(status: EngineStatus | null): string {
+  if (!status) return "";
+  const daemon = status.daemon ?? {};
+  const queues = status.queues ?? {};
+  const pause = status.pause ?? {};
+  const parts: string[] = [`${queues.indexed_files ?? 0} indexed`];
+  parts.push(
+    daemon.running
+      ? `daemon running${daemon.healthy === false ? " (unhealthy)" : ""}`
+      : "daemon stopped",
+  );
+  if (pause.paused) {
+    parts.push(`paused: ${pause.reason ?? "yes"}`);
+  }
+  if (queues.ocr_queued || queues.ocr_processing) {
+    parts.push(`ocr ${queues.ocr_processing ?? 0}/${queues.ocr_queued ?? 0}`);
+  }
+  if (queues.embedding_pending) {
+    parts.push(`${queues.embedding_pending} embeddings pending`);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Timestamps from the engine are whole seconds. Tolerate milliseconds and
+ * nanoseconds too, and return null rather than "Invalid Date".
+ */
+export function formatDate(value?: number | null): string | null {
+  if (!value) return null;
+  const ms = value >= 1e15 ? value / 1e6 : value >= 1e11 ? value : value * 1000;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleDateString();
 }
 
 export async function search(

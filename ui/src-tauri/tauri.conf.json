@@ -14,10 +14,11 @@
       {
         "label": "main",
         "title": "dsearch",
-        "width": 980,
-        "height": 680,
+        "width": 880,
+        "height": 580,
         "minWidth": 640,
-        "minHeight": 420
+        "minHeight": 420,
+        "center": true
       }
     ],
     "security": {
