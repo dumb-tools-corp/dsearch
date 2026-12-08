@@ -42,9 +42,11 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [x] Search view: query box, result list, preview pane, status footer
 - [x] `cargo check` and `cargo build` of `ui/src-tauri` pass; `dsearch-ui.exe` links
 - [x] `npm run build` produces the frontend bundle
+- [x] Runtime smoke test: app launches and stays up
+- [x] `get_settings` / `update_setting` commands (reuse `config set` validation)
+- [x] Settings view: roots, default limit, embeddings, battery pause
 - [ ] `preview` command (per-page/file preview payloads)
-- [ ] `get_settings` / `update_settings` commands
-- [ ] Settings view for roots, exclusions, resource limits
+- [ ] Settings view for exclusions and resource limits
 - [ ] Global hotkey + tray icon
 
 ### Phase 3: Windows parity

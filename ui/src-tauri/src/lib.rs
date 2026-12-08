@@ -30,6 +30,20 @@ fn with_engine<T>(
     }
 }
 
+fn with_engine_mut<T>(
+    state: &State<'_, AppState>,
+    f: impl FnOnce(&mut Engine) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_string())?;
+    match guard.as_mut() {
+        Ok(engine) => f(engine),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 #[tauri::command]
 fn search(
     state: State<'_, AppState>,
@@ -53,6 +67,18 @@ fn status(state: State<'_, AppState>) -> Result<Value, String> {
 fn db_path(state: State<'_, AppState>) -> Result<String, String> {
     with_engine(&state, |engine| {
         Ok(engine.db_path().to_string_lossy().into_owned())
+    })
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
+    with_engine(&state, |engine| Ok(engine.settings_json()))
+}
+
+#[tauri::command]
+fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<Value, String> {
+    with_engine_mut(&state, |engine| {
+        engine.set_setting(&key, &value).map_err(|e| e.to_string())
     })
 }
 
@@ -93,7 +119,12 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            search, status, db_path, open_path
+            search,
+            status,
+            db_path,
+            get_settings,
+            update_setting,
+            open_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running dsearch UI");

@@ -2,11 +2,14 @@
   import { onMount } from "svelte";
   import {
     describeError,
+    getSettings,
     openPath,
     search,
     status,
+    updateSetting,
     type EngineStatus,
     type SearchHit,
+    type SettingsPayload,
   } from "./lib/api";
 
   let query = $state("");
@@ -18,6 +21,47 @@
   let semantic = $state(false);
 
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  let showSettings = $state(false);
+  let settings = $state<SettingsPayload | null>(null);
+  let rootsText = $state("");
+  let savedNotice = $state<string | null>(null);
+
+  async function loadSettings() {
+    try {
+      settings = await getSettings();
+      rootsText = settings.settings.paths.roots.join("\n");
+      error = null;
+    } catch (e) {
+      error = describeError(e);
+    }
+  }
+
+  async function toggleSettings() {
+    showSettings = !showSettings;
+    if (showSettings && !settings) {
+      await loadSettings();
+    }
+  }
+
+  async function saveSetting(key: string, value: string) {
+    try {
+      await updateSetting(key, value);
+      savedNotice = `saved ${key}`;
+      await loadSettings();
+      setTimeout(() => (savedNotice = null), 2000);
+    } catch (e) {
+      error = describeError(e);
+    }
+  }
+
+  async function saveRoots() {
+    const roots = rootsText
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    await saveSetting("paths.roots", JSON.stringify(roots));
+  }
 
   async function runSearch() {
     if (query.trim().length < 2) {
@@ -81,11 +125,74 @@
 <main>
   <header>
     <h1>dsearch</h1>
-    <label class="semantic">
-      <input type="checkbox" bind:checked={semantic} onchange={runSearch} />
-      semantic
-    </label>
+    <div class="header-actions">
+      <label class="semantic">
+        <input type="checkbox" bind:checked={semantic} onchange={runSearch} />
+        semantic
+      </label>
+      <button onclick={toggleSettings}>
+        {showSettings ? "Close settings" : "Settings"}
+      </button>
+    </div>
   </header>
+
+  {#if showSettings}
+    <section class="settings">
+      {#if settings}
+        <p class="meta">config: {settings.config_file}</p>
+
+        <label class="field">
+          <span>Indexed roots (one per line)</span>
+          <textarea bind:value={rootsText} rows="4"></textarea>
+        </label>
+        <button onclick={saveRoots}>Save roots</button>
+
+        <label class="field row">
+          <span>Default result limit</span>
+          <input
+            type="number"
+            min="1"
+            max="100"
+            value={settings.settings.search.default_limit}
+            onchange={(e) =>
+              saveSetting("search.default_limit", (e.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+
+        <label class="field row">
+          <span>Semantic embeddings</span>
+          <input
+            type="checkbox"
+            checked={settings.settings.indexing.embeddings_enabled}
+            onchange={(e) =>
+              saveSetting(
+                "indexing.embeddings_enabled",
+                (e.currentTarget as HTMLInputElement).checked ? "true" : "false",
+              )}
+          />
+        </label>
+
+        <label class="field row">
+          <span>Pause heavy ML on battery</span>
+          <input
+            type="checkbox"
+            checked={settings.settings.resources.pause_on_battery}
+            onchange={(e) =>
+              saveSetting(
+                "resources.pause_on_battery",
+                (e.currentTarget as HTMLInputElement).checked ? "true" : "false",
+              )}
+          />
+        </label>
+
+        <p class="meta">state: {settings.effective_paths.state_dir}</p>
+        <p class="meta">models: {settings.effective_paths.models_dir}</p>
+        {#if savedNotice}<p class="ok">{savedNotice}</p>{/if}
+      {:else}
+        <p class="muted">Loading settings…</p>
+      {/if}
+    </section>
+  {/if}
 
   <div class="searchbar">
     <!-- svelte-ignore a11y_autofocus -->
@@ -174,12 +281,63 @@
     letter-spacing: 0.02em;
   }
 
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
   .semantic {
     display: flex;
     align-items: center;
     gap: 0.4rem;
     color: var(--muted);
     font-size: 0.85rem;
+  }
+
+  .settings {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 0.9rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    max-height: 45%;
+    overflow-y: auto;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 0.85rem;
+  }
+
+  .field.row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .field.row input[type="number"] {
+    width: 6rem;
+  }
+
+  textarea {
+    font: inherit;
+    color: inherit;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.5rem 0.6rem;
+    resize: vertical;
+  }
+
+  .ok {
+    color: #7ed6a5;
+    font-size: 0.85rem;
+    margin: 0;
   }
 
   .searchbar {

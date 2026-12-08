@@ -37,6 +37,26 @@ export async function openPath(path: string): Promise<void> {
   return invoke<void>("open_path", { path });
 }
 
+export interface SettingsPayload {
+  config_file: string;
+  settings: {
+    paths: { roots: string[]; state_dir?: string | null; models_dir?: string | null };
+    search: { default_limit: number; include_hidden: boolean };
+    indexing: { embeddings_enabled: boolean };
+    resources: { pause_on_battery: boolean; max_workers: number };
+    [key: string]: unknown;
+  };
+  effective_paths: { state_dir: string; models_dir: string; roots: string[] };
+}
+
+export async function getSettings(): Promise<SettingsPayload> {
+  return invoke<SettingsPayload>("get_settings");
+}
+
+export async function updateSetting(key: string, value: string): Promise<unknown> {
+  return invoke("update_setting", { key, value });
+}
+
 export function describeError(error: unknown): string {
   return typeof error === "string" ? error : String(error);
 }
