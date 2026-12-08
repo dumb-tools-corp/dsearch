@@ -35,11 +35,17 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 `query_service.rs`, `ranker.rs`, `search_cmd.rs`). Those are untouched here.
 
 ### Phase 2: Tauri app scaffold
-- [ ] Tauri 2 project in `ui/`
-- [ ] Commands: `search`, `preview`, `open_file`, `get_status`, `get_settings`, `update_settings`
-- [ ] Search view with filters, results, preview
+- [x] Engine API for frontends: `dsearch::api::Engine` (`search`, `status`, `db_path`)
+- [x] `AppConfig::load_from(path)` for explicit config selection
+- [x] Tauri 2 project in `ui/` (Svelte 5 + Vite, TypeScript)
+- [x] Commands: `search`, `status`, `db_path`, `open_path`
+- [x] Search view: query box, result list, preview pane, status footer
+- [x] `cargo check` and `cargo build` of `ui/src-tauri` pass; `dsearch-ui.exe` links
+- [x] `npm run build` produces the frontend bundle
+- [ ] `preview` command (per-page/file preview payloads)
+- [ ] `get_settings` / `update_settings` commands
 - [ ] Settings view for roots, exclusions, resource limits
-- [ ] Status view for index size, queue, and pause state
+- [ ] Global hotkey + tray icon
 
 ### Phase 3: Windows parity
 - [ ] Native watcher (`notify` crate / `ReadDirectoryChangesW`) behind `FsWatcher`

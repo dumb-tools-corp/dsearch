@@ -5,6 +5,7 @@
 //! shelling out to the binary.
 
 pub mod adapters;
+pub mod api;
 pub mod application;
 pub mod cli;
 pub mod config;

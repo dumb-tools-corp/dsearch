@@ -1,0 +1,4 @@
+# Share build artifacts with the engine crate at the repo root so the large
+# ML dependencies are not compiled twice.
+[build]
+target-dir = "../../target"

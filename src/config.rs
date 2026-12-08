@@ -214,6 +214,12 @@ fn default_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(env::temp_dir)
 }
 
+pub fn default_config_path(home: &Path) -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| home.join(".config"))
+        .join("dsearch/config.toml")
+}
+
 fn local_data_dir(home: &Path) -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share"))
 }
@@ -438,12 +444,14 @@ impl AppConfig {
         let home = default_home();
         let config_path = env::var_os("DSEARCH_CONFIG")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::config_dir()
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("dsearch/config.toml")
-            });
+            .unwrap_or_else(|| default_config_path(&home));
+        Self::load_from(config_path)
+    }
 
+    /// Load configuration from an explicit path. Desktop frontends use this so
+    /// they can point at a specific config file without touching the environment.
+    pub fn load_from(config_path: PathBuf) -> std::result::Result<Self, String> {
+        let home = default_home();
         let mut settings = if config_path.is_file() {
             let raw = fs::read_to_string(&config_path)
                 .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
