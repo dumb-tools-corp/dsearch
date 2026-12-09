@@ -1,55 +1,31 @@
-name: Rust CI
+name: V CI
 
 on:
   push:
-    branches: [main, feature/rust-multimodal-index]
+    branches: [main, alpha]
   pull_request:
-    branches: [main]
+    branches: [main, alpha]
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Format and compile
+    name: Build and test (V + C++17 ONNX bridge)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Compile
-        run: cargo check --all-targets
-      - name: Test
-        run: cargo test --all-targets
-      - name: Validate bundled frontend JavaScript
+      - name: Install system dependencies
         run: |
-          for script in src/frontend/js/*.js; do
-            node --check --input-type=module < "$script"
-          done
-      - name: Validate browser extension manifests
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          firefox = json.loads(Path("browser-extension/manifest.json").read_text())
-          chromium = json.loads(Path("browser-extension/manifest.chromium.json").read_text())
-
-          assert firefox["manifest_version"] == 3
-          assert firefox["background"].get("scripts") == ["background.js"]
-          assert "service_worker" not in firefox["background"]
-
-          assert chromium["manifest_version"] == 3
-          assert chromium["background"].get("service_worker") == "background.js"
-          assert "scripts" not in chromium["background"]
-          PY
-          node --check browser-extension/background.js
-          node --check browser-extension/vendor/Readability.js
-          node --check browser-extension/content.js
-          node --check browser-extension/popup.js
-      - name: Check optional image-captioning backend
-        run: cargo check --all-targets --features image-captioning
+          sudo apt-get update
+          sudo apt-get install -y g++ libsqlite3-dev libstb-dev pkg-config poppler-utils
+      - name: Install V
+        uses: vlang/setup-v@v1
+      - name: Compile C++17 ML bridge
+        run: make cpp/libdsearch_ml.a
+      - name: Type-check V sources
+        run: make check
+      - name: Run unit & integration tests
+        run: make test
+      - name: Build binary
+        run: make build
