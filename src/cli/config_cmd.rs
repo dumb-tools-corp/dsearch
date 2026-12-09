@@ -76,6 +76,9 @@ pub(crate) fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) 
         "search.include_hidden" => settings.search.include_hidden = parse_bool(value)?,
         "search.scan_max_depth" => settings.search.scan_max_depth = number!(usize),
         "search.scan_max_results" => settings.search.scan_max_results = number!(usize),
+        "search.skip_cloud_placeholders" => {
+            settings.search.skip_cloud_placeholders = parse_bool(value)?
+        }
         "search.excluded_directories" => settings.search.excluded_directories = parse_list(value)?,
         "search.excluded_extensions" => settings.search.excluded_extensions = parse_list(value)?,
         "indexing.embeddings_enabled" => settings.indexing.embeddings_enabled = parse_bool(value)?,

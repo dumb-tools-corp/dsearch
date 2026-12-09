@@ -1,14 +1,17 @@
 use crate::adapters::ml::embeddings::TEXT_MODEL_ID;
 use crate::application::resources::{
-    evaluate_heavy_ml_pause, is_pid_alive, read_daemon_state, unix_now,
+    evaluate_heavy_ml_pause, is_pid_alive, read_daemon_state, unix_now, DaemonRuntimeState,
+    ResourceGuardStatus,
 };
 use crate::config::AppConfig;
 use crate::error::Result;
+use crate::ipc;
 use clap::Args;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
@@ -25,7 +28,21 @@ fn read_live_pid(path: &Path) -> Option<i32> {
 
 pub fn collect_status(cfg: &AppConfig) -> Result<Value> {
     let now = unix_now();
-    let daemon_state = read_daemon_state(&cfg.daemon_state_path);
+
+    // Prefer the daemon's live channel; fall back to the heartbeat file when no
+    // indexer is listening (the common case for `dsearch status` while idle).
+    let live = ipc::query_status(&cfg.state_dir, Duration::from_millis(250));
+    let live_state: Option<DaemonRuntimeState> = live
+        .as_ref()
+        .and_then(|value| value.get("state"))
+        .and_then(|state| serde_json::from_value(state.clone()).ok());
+    let live_guard: Option<ResourceGuardStatus> = live
+        .as_ref()
+        .and_then(|value| value.get("guard"))
+        .and_then(|guard| serde_json::from_value(guard.clone()).ok());
+    let source = if live.is_some() { "ipc" } else { "state-file" };
+
+    let daemon_state = live_state.or_else(|| read_daemon_state(&cfg.daemon_state_path));
     let daemon_pid = read_live_pid(&cfg.daemon_pid_path).or_else(|| {
         daemon_state
             .as_ref()
@@ -101,7 +118,8 @@ pub fn collect_status(cfg: &AppConfig) -> Result<Value> {
         }
     }
 
-    let guard = evaluate_heavy_ml_pause(&cfg.settings.resources, &cfg.state_dir);
+    let guard = live_guard
+        .unwrap_or_else(|| evaluate_heavy_ml_pause(&cfg.settings.resources, &cfg.state_dir));
     let active_workers = daemon_state
         .as_ref()
         .filter(|_| daemon_running)
@@ -110,6 +128,7 @@ pub fn collect_status(cfg: &AppConfig) -> Result<Value> {
         + usize::from(image_sync_running);
 
     Ok(json!({
+        "source": source,
         "daemon": {
             "running": daemon_running,
             "healthy": daemon_healthy,

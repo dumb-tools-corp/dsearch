@@ -35,6 +35,7 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
         cfg.settings.search.excluded_directories.clone(),
         cfg.settings.search.excluded_extensions.clone(),
         cfg.settings.search.include_hidden,
+        cfg.settings.search.skip_cloud_placeholders,
     );
     let extractor = CompositeTextExtractor {
         images: cfg.settings.indexing.images.clone(),

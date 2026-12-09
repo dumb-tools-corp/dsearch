@@ -120,6 +120,7 @@
     { group: "Search", key: "search.include_hidden", label: "Include hidden files", type: "bool" },
     { group: "Search", key: "search.scan_max_depth", label: "Maximum scan depth", type: "number", min: 1, max: 32 },
     { group: "Search", key: "search.scan_max_results", label: "Maximum files per scan", type: "number", min: 100 },
+    { group: "Search", key: "search.skip_cloud_placeholders", label: "Skip OneDrive/cloud placeholders", type: "bool" },
     { group: "Search", key: "search.excluded_directories", label: "Excluded directories (comma separated)", type: "list" },
     { group: "Search", key: "search.excluded_extensions", label: "Excluded extensions (comma separated)", type: "list" },
     { group: "Indexing", key: "indexing.embeddings_enabled", label: "Semantic embeddings", type: "bool" },

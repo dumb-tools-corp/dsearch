@@ -53,14 +53,14 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [x] Native watcher (`notify` crate / `ReadDirectoryChangesW`) behind `FsWatcher`, with the polling watcher as a fallback
 - [x] Power status and CPU load guards (`GetSystemPowerStatus`, `GetSystemTimes` sampling)
 - [x] Desktop integration: Windows clipboard image/text, balloon notifications, focus-and-paste, open with default app
+- [x] Windows file identity from directory enumeration (`GetFileInformationByHandleEx`), with per-file open as fallback
 - [ ] Windows theme detection (or drop for first release)
-- [ ] Windows file identity without opening each file (currently `file_identity` opens the file on Windows; this slows large scans)
 
 ### Phase 4: Background indexing
 - [x] The desktop app starts and stops the indexer (`dsearch-ui.exe indexer`)
 - [x] "Start dsearch at sign-in" toggle using the HKCU `Run` key (no admin rights)
-- [ ] UI reads indexer status over a named pipe (currently re-reads `daemon.pid`/`daemon-state.json` on demand)
-- [ ] OneDrive placeholder detection before the first full index
+- [x] UI reads live indexer status over a local channel (named pipe on Windows, socket on Unix), falling back to `daemon-state.json`
+- [x] OneDrive / cloud placeholder detection (`FILE_ATTRIBUTE_OFFLINE`/`RECALL_ON_*`), skipped by default so indexing does not download files
 
 ### Phase 5: Packaging
 - [x] Tauri NSIS installer (and MSI) produced by `npm run tauri build`
@@ -73,6 +73,48 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 - [x] Unit tests for the library (60) and the autostart Tauri command
 - [x] Windows CI
 - [ ] Manual laptop test: sleep/resume, battery, OneDrive folder, first full index
+
+## Measured performance
+
+Windows 11, release build, December 2026. Reproduce with
+`cargo run --release --example scan_bench` (optionally `BENCH_FILES`,
+`BENCH_DIRS`, and `DSEARCH_BENCH_CONFIG`).
+
+Scan of 12,120 entries (12,000 files, 2.4 MiB, 120 directories):
+
+| Path | Time | Throughput |
+| --- | --- | --- |
+| Legacy per-file identity (open/close each file) | 1.49–1.57 s | 7.6–8.1k files/s |
+| New directory identity (`GetFileInformationByHandleEx`) | 0.59–0.62 s | 19.4–20.4k files/s |
+| Directory enumeration alone | 0.41–0.46 s | 26–30k entries/s |
+
+The scan path is **2.4–2.7× faster**. Identity, attributes and the
+placeholder decision now come from one enumeration per directory instead of
+one file handle per entry; the per-file open remains only as a fallback.
+
+Status channel (named pipe): 100 queries, avg **0.35–0.40 ms**, p50 0.32–0.37 ms,
+p95 0.55–0.64 ms, no missed responses. The UI therefore reads live daemon state
+without waiting for the next 5-second heartbeat.
+
+Indexing and search on a generated 5,000-file corpus (small Markdown files;
+the default `search.scan_max_results` is 5,000, so only 5,000 of 12,000 files
+were admitted):
+
+| Operation | Result |
+| --- | --- |
+| First `index sync` (5,000 files) | 316 s (~16 files/s) |
+| Second `index sync` (no changes) | 0.57 s |
+| Search, term with no matches | 30.6 ms avg (p50 30.5, p95 35.9) |
+| Search, term matching all 5,000 | 126 ms avg (p50 122, p95 186) |
+| Repository open (schema init), dev build | 10.5 ms |
+| Knowledge store open, dev build | 2.6 ms |
+
+The scan optimisation does not affect these numbers; they are ranked/DB work.
+Two follow-ups are visible from this data: batch index writes or a single
+transaction per sync (the first index is ~16 files/s), and avoid re-running
+schema initialisation plus opening two connections on every query (the fixed
+search overhead). Neither is in the current scope; they are recorded here so
+the next optimisation pass can target them.
 
 ## Fixes from the first UI review
 
@@ -90,6 +132,7 @@ unformatted on `main` (`text_extract.rs`, `repo/schema.rs`, `repo/search.rs`,
 ## Known limitations
 
 - The polling watcher (fallback only; used if the native watcher cannot start) re-walks the configured roots every 30 seconds and reports renames as delete plus create.
+- Cloud placeholder detection relies on Windows file attributes. A file that is dehydrated but does not carry `OFFLINE`/`RECALL_ON_*` (some third-party clients) is still read.
 - `resolve_executable` on Windows tries `<name>` and `<name>.exe` in each `PATH` directory.
 - Windows notifications use a short-lived `NotifyIcon` balloon rather than a WinRT toast, so they do not appear in the Action Center.
 - The CPU guard on Windows samples overall machine utilisation, not a 1-minute load average; the first sample after startup returns `None` until a second sample is available.

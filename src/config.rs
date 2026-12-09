@@ -50,6 +50,9 @@ pub struct SearchConfig {
     pub include_hidden: bool,
     pub scan_max_depth: usize,
     pub scan_max_results: usize,
+    /// Skip dehydrated cloud files (OneDrive/Dropbox placeholders) so indexing
+    /// does not download them. No effect on platforms without cloud attributes.
+    pub skip_cloud_placeholders: bool,
     pub excluded_directories: Vec<String>,
     pub excluded_extensions: Vec<String>,
 }
@@ -268,6 +271,7 @@ impl Default for SearchConfig {
             include_hidden: false,
             scan_max_depth: 6,
             scan_max_results: 5000,
+            skip_cloud_placeholders: true,
             excluded_directories: vec![
                 ".git",
                 "node_modules",
