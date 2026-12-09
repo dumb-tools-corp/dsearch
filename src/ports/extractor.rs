@@ -1,4 +1,4 @@
-use crate::domain::document::FileEntry;
+use crate::domain::document::{EmbeddedChunk, FileEntry};
 use crate::domain::ocr::layout::OcrBox;
 use crate::error::{DsearchError, Result};
 use std::collections::HashMap;
@@ -39,21 +39,30 @@ pub trait OcrProvider {
     }
 }
 
-pub trait CaptionProvider {
-    fn batch_captions(&self, paths: &[String]) -> HashMap<String, String>;
-    /// Unload any captioning models (e.g., SmolVLM-256M) that have exceeded their idle timeout.
-    fn unload_idle_captioner(&self) -> usize {
-        0
-    }
-    /// Immediately unload any loaded captioning model.
-    fn force_unload_captioner(&self) -> usize {
-        0
-    }
-}
-
 /// Local dense-vector inference. Implementations must be lazy and CPU-bounded.
 pub trait EmbeddingProvider {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>>;
+    /// Embed pre-split document chunks `(page_no, text)` into individual normalized vectors.
+    fn embed_document_chunks(
+        &self,
+        chunks: &[(Option<i64>, String)],
+    ) -> Result<Vec<EmbeddedChunk>> {
+        let mut out = Vec::with_capacity(chunks.len());
+        for (idx, (page_no, text)) in chunks.iter().enumerate() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let vector = self.embed_document(trimmed)?;
+            out.push(EmbeddedChunk {
+                chunk_index: idx as i64,
+                page_no: *page_no,
+                snippet: trimmed.chars().take(240).collect(),
+                vector,
+            });
+        }
+        Ok(out)
+    }
     fn embed_clip_text(&self, text: &str) -> Result<Vec<f32>>;
     fn embed_image(&self, path: &Path) -> Result<Vec<f32>>;
     /// Embed a batch of images. Implementations may override this to batch ONNX inference.

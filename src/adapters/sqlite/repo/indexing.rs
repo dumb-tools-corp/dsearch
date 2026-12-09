@@ -1,5 +1,5 @@
 use super::SqliteIndexRepository;
-use crate::domain::document::{CachedImage, FileEntry, IndexStats};
+use crate::domain::document::{CachedImage, EmbeddedChunk, FileEntry, IndexStats};
 use crate::domain::search::tfidf::{compute_idf, normalize_doc_weights};
 use crate::error::{DsearchError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -191,14 +191,79 @@ impl SqliteIndexRepository {
         }
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO embedding_vectors(path,model_id,modality,dimensions,vector,content_hash)
-             VALUES(?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(path,model_id,modality) DO UPDATE SET
+            "INSERT INTO embedding_vectors(path,model_id,modality,chunk_id,page_no,snippet,dimensions,vector,content_hash)
+             VALUES(?1,?2,?3,0,NULL,'',?4,?5,?6)
+             ON CONFLICT(path,model_id,modality,chunk_id) DO UPDATE SET
                 dimensions=excluded.dimensions, vector=excluded.vector,
                 content_hash=excluded.content_hash, updated_at=unixepoch()",
             params![path, model_id, modality, vector.len() as i64, bytes, hash],
         )?;
         Ok(())
+    }
+
+    pub(super) fn replace_text_embeddings_impl(
+        &self,
+        path: &str,
+        model_id: &str,
+        modality: &str,
+        chunks: &[EmbeddedChunk],
+        hash: &str,
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            return Err(DsearchError::InvalidInput(
+                "cannot store zero embedding chunks".into(),
+            ));
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM embedding_vectors WHERE path=?1 AND model_id=?2 AND modality=?3",
+            params![path, model_id, modality],
+        )?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO embedding_vectors
+                    (path, model_id, modality, chunk_id, page_no, snippet, dimensions, vector, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for chunk in chunks {
+                if chunk.vector.is_empty() || chunk.vector.iter().any(|v| !v.is_finite()) {
+                    return Err(DsearchError::InvalidInput(
+                        "embedding vector is empty or contains non-finite values".into(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(chunk.vector.len() * 4);
+                for value in &chunk.vector {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                ins.execute(params![
+                    path,
+                    model_id,
+                    modality,
+                    chunk.chunk_index,
+                    chunk.page_no,
+                    chunk.snippet,
+                    chunk.vector.len() as i64,
+                    bytes,
+                    hash,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn load_pdf_pages_text_impl(&self, path: &str) -> Result<Vec<(i64, String)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT page_no, body FROM pdf_pages WHERE path = ?1 ORDER BY page_no",
+        )?;
+        let rows = stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub(super) fn load_embedding_batch_impl(
@@ -208,7 +273,7 @@ impl SqliteIndexRepository {
     ) -> Result<Vec<(String, String, String)>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT f.path, substr(files_fts.body, 1, 40000), COALESCE(content_hashes.content_hash, '')
+            "SELECT f.path, files_fts.body, COALESCE(content_hashes.content_hash, '')
              FROM files f
              JOIN files_fts ON files_fts.path = f.path
              LEFT JOIN content_hashes ON content_hashes.path = f.path
@@ -246,8 +311,9 @@ impl SqliteIndexRepository {
         modality: &str,
     ) -> Result<HashSet<String>> {
         let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT path FROM embedding_vectors WHERE model_id=?1 AND modality=?2")?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT path FROM embedding_vectors WHERE model_id=?1 AND modality=?2",
+        )?;
         let rows = stmt.query_map(params![model_id, modality], |row| row.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {

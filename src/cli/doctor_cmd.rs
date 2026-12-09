@@ -14,7 +14,7 @@ const RECOMMENDED_INOTIFY_WATCHES: u64 = 65_536;
 
 #[derive(Args, Debug, Default)]
 pub struct DoctorArgs {
-    /// Apply safe local fixes (create state/model dirs, write SmolVLM manifest, clean stale locks/jobs)
+    /// Apply safe local fixes (create state/model dirs, clean stale locks/jobs)
     #[arg(long)]
     pub fix: bool,
 }
@@ -74,14 +74,12 @@ fn check_and_fix_stale_pid(
             return (true, format!("active process pid={pid}"));
         }
     }
-    if fix {
-        if fs::remove_file(path).is_ok() {
-            fixes.push(format!(
-                "removed stale {label} lock file {}",
-                path.display()
-            ));
-            return (true, "removed stale lock file".into());
-        }
+    if fix && fs::remove_file(path).is_ok() {
+        fixes.push(format!(
+            "removed stale {label} lock file {}",
+            path.display()
+        ));
+        return (true, "removed stale lock file".into());
     }
     (
         false,
@@ -180,7 +178,7 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         );
     }
 
-    // 3. Model files check (OCR, Handwriting OCR, Texo, SmolVLM manifest, embeddings)
+    // 3. Model files check (OCR, Handwriting OCR, Texo, embeddings)
     let printed_base = {
         let p = Path::new(&cfg.settings.models.ocr_printed);
         if p.is_absolute() {
@@ -201,24 +199,6 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
     let rec = printed_base.join("rec/inference.onnx");
     let hw_rec = hw_base.join("rec/inference.onnx");
     let texo = cfg.models_dir.join("texo-distill-f16.gguf");
-    let smolvlm_manifest = cfg.models_dir.join("argus/smolvlm-256m-instruct.toml");
-
-    if args.fix && !smolvlm_manifest.is_file() {
-        if let Some(parent) = smolvlm_manifest.parent() {
-            if fs::create_dir_all(parent).is_ok()
-                && fs::write(
-                    &smolvlm_manifest,
-                    include_str!("../../models/smolvlm-256m-instruct.toml"),
-                )
-                .is_ok()
-            {
-                fixes_applied.push(format!(
-                    "installed SmolVLM manifest at {}",
-                    smolvlm_manifest.display()
-                ));
-            }
-        }
-    }
 
     check(
         "model:ppocr-detector",
@@ -243,24 +223,6 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         },
     );
     check("model:texo", texo.is_file(), texo.display().to_string());
-    let smolvlm_ok = smolvlm_manifest.is_file() || !cfg.settings.indexing.images.captions;
-    check(
-        "model:smolvlm-manifest",
-        smolvlm_ok,
-        if smolvlm_manifest.is_file() {
-            smolvlm_manifest.display().to_string()
-        } else if cfg.settings.indexing.images.captions {
-            format!(
-                "missing {}; rerun with `dsearch doctor --fix`",
-                smolvlm_manifest.display()
-            )
-        } else {
-            format!(
-                "optional (image captions disabled; expected at {})",
-                smolvlm_manifest.display()
-            )
-        },
-    );
 
     let embedding_dir = cfg.models_dir.join("embeddings/fastembed");
     let embedding_bytes = directory_bytes(&embedding_dir);
@@ -332,19 +294,27 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
             }
             Value::Object(counts)
         };
-        let vectors: Value = {
+        let (embedded_files, embedding_chunks): (Value, Value) = {
             let mut stmt = conn.prepare(
-                "SELECT model_id || ':' || modality, COUNT(*) FROM embedding_vectors GROUP BY model_id, modality",
+                "SELECT model_id || ':' || modality, COUNT(DISTINCT path), COUNT(*)
+                 FROM embedding_vectors
+                 GROUP BY model_id, modality",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
             })?;
-            let mut counts = serde_json::Map::new();
+            let mut file_counts = serde_json::Map::new();
+            let mut chunk_counts = serde_json::Map::new();
             for row in rows {
-                let (model, count) = row?;
-                counts.insert(model, json!(count));
+                let (model, files, chunks) = row?;
+                file_counts.insert(model.clone(), json!(files));
+                chunk_counts.insert(model, json!(chunks));
             }
-            Value::Object(counts)
+            (Value::Object(file_counts), Value::Object(chunk_counts))
         };
         let worker_metrics: Vec<Value> = {
             let mut stmt = conn.prepare(
@@ -366,7 +336,8 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
             "exists": true,
             "integrity": integrity.clone(),
             "queue": queue,
-            "embeddings": vectors,
+            "embeddings": embedded_files,
+            "embedding_chunks": embedding_chunks,
             "recent_worker_metrics": worker_metrics
         });
         check("database:integrity", integrity == "ok", integrity);
@@ -433,12 +404,76 @@ mod tests {
         };
 
         let report = build_report(&DoctorArgs { fix: true }, &cfg).unwrap();
-        assert!(models.join("argus/smolvlm-256m-instruct.toml").is_file());
+        assert!(models.is_dir());
         assert!(!state.join("image-sync.pid").exists());
         let fixes = report["fixes_applied"].as_array().unwrap();
         assert!(fixes.len() >= 2);
         let checks = report["checks"].as_array().unwrap();
         assert!(checks.iter().any(|c| c["name"] == "system:inotify-watches"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn doctor_reports_distinct_embedded_files_and_total_chunks() {
+        use crate::adapters::sqlite::repo::SqliteIndexRepository;
+        use crate::domain::document::EmbeddedChunk;
+        use crate::ports::repository::IndexRepository;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("dsearch-doctor-chunks-{nonce}"));
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let db_path = state.join("index.db");
+        let repo = SqliteIndexRepository::open(&db_path).unwrap();
+        repo.replace_text_embeddings(
+            "/tmp/book.pdf",
+            "all-minilm-l6-v2-q",
+            "text",
+            &[
+                EmbeddedChunk {
+                    chunk_index: 0,
+                    page_no: Some(1),
+                    snippet: "page one".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                },
+                EmbeddedChunk {
+                    chunk_index: 1,
+                    page_no: Some(2),
+                    snippet: "page two".into(),
+                    vector: vec![0.0, 1.0, 0.0],
+                },
+            ],
+            "hash-book",
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            config_path: state.join("config.toml"),
+            state_dir: state.clone(),
+            db_path,
+            cache_txt: state.join("files.txt"),
+            rev_file: state.join("rev"),
+            img_lock_path: state.join("image-sync.pid"),
+            daemon_pid_path: state.join("daemon.pid"),
+            daemon_state_path: state.join("daemon-state.json"),
+            models_dir: root.join("models"),
+            search_roots: Vec::new(),
+            embeddings_enabled: true,
+            inference_threads: 2,
+            image_batch_size: 2,
+            pdf_page_limit: 50,
+            settings: DsearchSettings::default(),
+        };
+
+        let report = build_report(&DoctorArgs { fix: false }, &cfg).unwrap();
+        assert_eq!(report["database"]["embeddings"]["all-minilm-l6-v2-q:text"], 1);
+        assert_eq!(
+            report["database"]["embedding_chunks"]["all-minilm-l6-v2-q:text"],
+            2
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

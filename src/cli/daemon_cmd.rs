@@ -40,7 +40,6 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
     let ml = RustOcrProvider::with_idle_timeout(
         cfg.models_dir.clone(),
         cfg.inference_threads,
-        cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
         idle_timeout,
@@ -51,7 +50,7 @@ pub fn run(args: DaemonArgs, cfg: &AppConfig) -> Result<()> {
         cfg.inference_threads,
         idle_timeout,
     );
-    let sync_service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &ml, &embeddings);
+    let sync_service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &embeddings);
     let mut watcher = LinuxInotifyWatcher::new(
         cfg.search_roots.clone(),
         cfg.settings.search.excluded_directories.clone(),

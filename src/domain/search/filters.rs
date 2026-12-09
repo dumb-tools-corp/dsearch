@@ -57,25 +57,15 @@ impl ParsedQuery {
                 }
             } else if let Some(val) = lower.strip_prefix("in:") {
                 match val.trim() {
-                    "web" | "pages" => {
-                        if !parsed.sources.contains(&"web".to_string()) {
-                            parsed.sources.push("web".to_string());
-                        }
-                    }
-                    "chat" | "chats" | "conversations" => {
-                        if !parsed.sources.contains(&"conversation".to_string()) {
-                            parsed.sources.push("conversation".to_string());
-                        }
-                    }
                     "files" | "file" => {
                         if !parsed.sources.contains(&"file".to_string()) {
                             parsed.sources.push("file".to_string());
                         }
                     }
-                    other if !other.is_empty() => {
-                        if !parsed.sources.contains(&other.to_string()) {
-                            parsed.sources.push(other.to_string());
-                        }
+                    other
+                        if !other.is_empty() && !parsed.sources.contains(&other.to_string()) =>
+                    {
+                        parsed.sources.push(other.to_string());
                     }
                     _ => {}
                 }
@@ -99,37 +89,20 @@ impl ParsedQuery {
     }
 
     pub fn wants_files(&self) -> bool {
-        let type_allows = self.types.is_empty()
-            || self.types.iter().any(|t| {
-                !matches!(
-                    t.as_str(),
-                    "web" | "web_page" | "article" | "chat" | "conversation" | "answer"
-                )
-            });
-        let source_allows = self.sources.is_empty()
-            || self.sources.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "web" | "web_page" | "chat" | "conversation" | "answer"
-                )
-            });
-        type_allows && source_allows
+        true
     }
 
-    pub fn wants_knowledge(&self) -> bool {
+    /// True when the active `type:` / `source:` filters can match image files.
+    /// Used to avoid loading CLIP vision/text models on pure document queries (e.g. `type:pdf`).
+    pub fn allows_images(&self) -> bool {
         let type_allows = self.types.is_empty()
             || self.types.iter().any(|t| {
-                matches!(
-                    t.as_str(),
-                    "web" | "web_page" | "article" | "chat" | "conversation" | "answer"
-                )
+                matches!(t.as_str(), "image" | "img" | "images" | "file")
+                    || IMAGE_EXTS.contains(&t.as_str())
             });
         let source_allows = self.sources.is_empty()
             || self.sources.iter().any(|s| {
-                matches!(
-                    s.as_str(),
-                    "web" | "web_page" | "chat" | "conversation" | "answer"
-                ) || !matches!(s.as_str(), "file" | "files" | "doc" | "image" | "dir")
+                !matches!(s.as_str(), "doc" | "docs" | "dir" | "dirs")
             });
         type_allows && source_allows
     }
@@ -159,7 +132,6 @@ impl ParsedQuery {
                 "code" => CODE_EXTS.contains(&ext.as_str()),
                 "dir" | "folder" => source == "dir",
                 "file" => true,
-                "web" | "web_page" | "article" | "chat" | "conversation" | "answer" => false,
                 other => ext == other,
             });
             if !matched {
@@ -174,42 +146,7 @@ impl ParsedQuery {
                 "doc" | "docs" => src_low == "doc",
                 "image" | "images" => src_low == "image",
                 "dir" | "dirs" => src_low == "dir",
-                "web" | "web_page" | "chat" | "conversation" | "answer" => false,
                 other => src_low == other || path_low.contains(other),
-            });
-            if !matched {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub fn matches_knowledge(&self, kind: &str, url: Option<&str>, updated_at: i64) -> bool {
-        if let Some(after_ts) = self.after_timestamp {
-            if updated_at < after_ts {
-                return false;
-            }
-        }
-        let kind_low = kind.to_ascii_lowercase();
-        if !self.types.is_empty() {
-            let matched = self.types.iter().any(|t| match t.as_str() {
-                "web" | "web_page" | "article" => kind_low == "web_page",
-                "chat" | "conversation" => matches!(kind_low.as_str(), "conversation" | "answer"),
-                "answer" => kind_low == "answer",
-                _ => false,
-            });
-            if !matched {
-                return false;
-            }
-        }
-        if !self.sources.is_empty() {
-            let url_low = url.unwrap_or("").to_ascii_lowercase();
-            let matched = self.sources.iter().any(|s| match s.as_str() {
-                "web" | "web_page" => kind_low == "web_page",
-                "chat" | "conversation" => matches!(kind_low.as_str(), "conversation" | "answer"),
-                "answer" => kind_low == "answer",
-                "file" | "files" | "doc" | "image" | "dir" => false,
-                other => kind_low == other || (!url_low.is_empty() && url_low.contains(other)),
             });
             if !matched {
                 return false;
@@ -267,23 +204,25 @@ mod tests {
     }
 
     #[test]
-    fn file_and_knowledge_filters_match_expected_items() {
+    fn file_filters_and_allows_images_match_expected_items() {
         let q = ParsedQuery::parse("notes type:pdf after:2026-01");
         let jan_2026 = parse_after_value("2026-01").unwrap().0;
         assert!(q.matches_file("/home/u/lecture.pdf", "doc", Some(jan_2026 + 3600)));
         assert!(!q.matches_file("/home/u/lecture.pdf", "doc", Some(jan_2026 - 3600)));
         assert!(!q.matches_file("/home/u/lecture.md", "doc", Some(jan_2026 + 3600)));
+        assert!(!q.allows_images());
 
-        let web_q = ParsedQuery::parse("rust source:web");
-        assert!(web_q.matches_knowledge("web_page", Some("https://doc.rust-lang.org"), jan_2026));
-        assert!(!web_q.matches_knowledge("conversation", None, jan_2026));
-        assert!(!web_q.wants_files());
+        let img_q = ParsedQuery::parse("diagram type:image");
+        assert!(img_q.allows_images());
+        let open_q = ParsedQuery::parse("diagram");
+        assert!(open_q.allows_images());
 
         let notes_q = ParsedQuery::parse("type:notes entropy");
         assert!(notes_q.matches_file("/home/u/Entropy.rnote", "doc", None));
         assert!(notes_q.matches_file("/home/u/Integrals.scrvn", "doc", None));
         assert!(notes_q.matches_file("/home/u/Lab5.xopp", "doc", None));
         assert!(!notes_q.matches_file("/home/u/book.epub", "doc", None));
+        assert!(!notes_q.allows_images());
 
         let ebook_q = ParsedQuery::parse("type:ebook mistborn");
         assert!(ebook_q.matches_file("/home/u/Mistborn.epub", "doc", None));

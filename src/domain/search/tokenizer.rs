@@ -1,14 +1,15 @@
 const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "this", "that", "from", "are", "was", "were", "have", "has",
-    "had", "not", "but", "you", "your", "can", "will", "into", "also", "than", "then", "them",
-    "they", "their", "there", "here", "what", "when", "where", "which", "while", "about", "after",
-    "before", "between", "each", "other", "some", "such", "only", "same", "very", "just", "more",
-    "most", "use", "used", "using", "its", "out", "all", "any", "both", "few", "how", "why", "who",
-    "whom", "been", "being", "does", "did", "doing", "would", "could", "should", "may", "might",
-    "must", "shall", "over", "under", "again", "further", "once", "during", "through", "above",
-    "below", "import", "def", "return", "const", "let", "var", "function", "class", "true",
-    "false", "null", "none", "void", "int", "str", "self", "public", "private", "static", "export",
-    "default", "include", "endif", "ifdef",
+    "is", "of", "as", "at", "in", "on", "to", "by", "an", "be", "or", "it", "we", "he", "my",
+    "so", "up", "no", "if", "do", "us", "am", "me", "the", "and", "for", "with", "this", "that",
+    "from", "are", "was", "were", "have", "has", "had", "not", "but", "you", "your", "can", "will",
+    "into", "also", "than", "then", "them", "they", "their", "there", "here", "what", "when",
+    "where", "which", "while", "about", "after", "before", "between", "each", "other", "some",
+    "such", "only", "same", "very", "just", "more", "most", "use", "used", "using", "its", "out",
+    "all", "any", "both", "few", "how", "why", "who", "whom", "been", "being", "does", "did",
+    "doing", "would", "could", "should", "may", "might", "must", "shall", "over", "under",
+    "again", "further", "once", "during", "through", "above", "below", "import", "def", "return",
+    "const", "let", "var", "function", "class", "true", "false", "null", "none", "void", "int",
+    "str", "self", "public", "private", "static", "export", "default", "include", "endif", "ifdef",
 ];
 fn math_alias(ch: char) -> Option<&'static str> {
     Some(match ch {
@@ -116,6 +117,10 @@ mod tests {
         assert_eq!(
             tokenize_content("The quick brown fox and a 123 diagram"),
             vec!["quick", "brown", "fox", "123", "diagram"]
+        );
+        assert_eq!(
+            tokenize_content("The 1 kg sample of moist air is taken as the closed system at 1 bar"),
+            vec!["kg", "sample", "moist", "air", "taken", "closed", "system", "bar"]
         );
     }
     #[test]

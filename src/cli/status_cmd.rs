@@ -87,8 +87,8 @@ pub fn collect_status(cfg: &AppConfig) -> Result<Value> {
                 embedding_pending = conn
                     .query_row(
                         "SELECT COUNT(*) FROM files f
-                         JOIN files_fts ON files_fts.path = f.path
-                         WHERE f.is_dir = 0 AND LENGTH(TRIM(files_fts.body)) > 0
+                         JOIN doc_meta dm ON dm.path = f.path
+                         WHERE f.is_dir = 0 AND dm.has_body = 1
                            AND NOT EXISTS (
                                SELECT 1 FROM embedding_vectors ev
                                WHERE ev.path = f.path AND ev.model_id = ?1 AND ev.modality = 'text'

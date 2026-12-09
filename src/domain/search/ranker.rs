@@ -54,8 +54,8 @@ pub fn compute_lexical_breakdown(
 ) -> ScoreBreakdown {
     let cov_mult = coverage * coverage;
     let tfidf_points = cos_sim.max(0.0) * 1200.0;
-    let bm25_points = if fts_matched {
-        (bm25_raw * 30.0).min(300.0)
+    let bm25_points = if fts_matched && bm25_raw > 0.0 {
+        600.0 * bm25_raw / (bm25_raw + 12.0)
     } else {
         0.0
     };
@@ -125,7 +125,34 @@ pub fn format_score_explanation(b: &ScoreBreakdown) -> String {
 }
 
 /// Similarity ratio matching Python's `difflib.SequenceMatcher(None, a, b).ratio()`.
+/// Uses a zero-allocation stack buffer for ASCII tokens up to 63 bytes.
 pub fn similarity_ratio(a: &str, b: &str) -> f64 {
+    if a.is_ascii() && b.is_ascii() && b.len() < 64 {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let total = ab.len() + bb.len();
+        if total == 0 {
+            return 1.0;
+        }
+        if ab.is_empty() || bb.is_empty() {
+            return 0.0;
+        }
+        let mut dp = [0u16; 64];
+        for &ca in ab {
+            let mut prev = 0u16;
+            for (j, &cb) in bb.iter().enumerate() {
+                let temp = dp[j + 1];
+                if ca == cb {
+                    dp[j + 1] = prev + 1;
+                } else if dp[j] > dp[j + 1] {
+                    dp[j + 1] = dp[j];
+                }
+                prev = temp;
+            }
+        }
+        return (2.0 * f64::from(dp[bb.len()])) / (total as f64);
+    }
+
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
     let total = a_chars.len() + b_chars.len();
@@ -154,12 +181,8 @@ pub fn similarity_ratio(a: &str, b: &str) -> f64 {
 }
 
 /// Fuzzy similarity threshold for typo-tolerant OCR token matching.
-pub fn fuzzy_token_threshold(query_tok: &str) -> f64 {
-    if query_tok.chars().count() >= 6 {
-        0.68
-    } else {
-        0.72
-    }
+pub fn fuzzy_token_threshold(_query_tok: &str) -> f64 {
+    0.78
 }
 
 /// Similarity between a query token and a candidate document token, returning
@@ -171,6 +194,11 @@ pub fn fuzzy_token_similarity(query_tok: &str, candidate_word: &str) -> f64 {
     let q_len = query_tok.chars().count();
     let c_len = candidate_word.chars().count();
     if q_len < 4 || c_len < 4 || q_len.abs_diff(c_len) > 3 {
+        return 0.0;
+    }
+    // Upper bound on SequenceMatcher ratio: 2 * min(q, c) / (q + c).
+    if (2.0 * (q_len.min(c_len) as f64)) / ((q_len + c_len) as f64) < fuzzy_token_threshold(query_tok)
+    {
         return 0.0;
     }
     similarity_ratio(query_tok, candidate_word)
@@ -188,7 +216,7 @@ pub fn inspect_passage_and_phrase(
     q_tokens: &[String],
     existing_snippet: &str,
 ) -> (bool, String) {
-    let body_slice: String = body.chars().take(35_000).collect();
+    let body_slice: String = body.chars().take(250_000).collect();
     let hay = format!("{title}\n{body_slice}");
     let collapsed_orig = collapse_whitespace(&hay);
     let norm_hay = collapsed_orig.to_ascii_lowercase();
@@ -222,7 +250,7 @@ pub fn inspect_passage_and_phrase(
     let mut best_line = existing_snippet.to_string();
     let mut best_hits = 0usize;
 
-    let body_lines_src: String = body.chars().take(25_000).collect();
+    let body_lines_src: String = body.chars().take(100_000).collect();
     for line in body_lines_src.lines() {
         let clean = collapse_whitespace(line);
         if clean.chars().count() < 4 {
@@ -318,6 +346,10 @@ pub fn best_pdf_page(
     let mut best: Option<(usize, usize)> = None; // (score, index)
     for (i, (_, body, _)) in pages.iter().enumerate() {
         let norm = collapse_whitespace(body).to_ascii_lowercase();
+        let phrase = !raw_query_norm.is_empty() && norm.contains(raw_query_norm);
+        if phrase {
+            return Some(i);
+        }
         let page_toks = extract_raw_tokens(&norm);
         let page_tok_set: HashSet<&str> = page_toks.iter().map(|s| s.as_str()).collect();
         let exact_hits = page_tok_set
@@ -325,21 +357,22 @@ pub fn best_pdf_page(
             .filter(|t| tok_set.contains(**t))
             .count();
         let mut fuzzy_pts = 0usize;
-        for qt in &tok_set {
-            if page_tok_set.contains(qt) || qt.chars().count() < 4 {
-                continue;
-            }
-            let thresh = fuzzy_token_threshold(qt);
-            let max_sim = page_tok_set
-                .iter()
-                .map(|pt| fuzzy_token_similarity(qt, pt))
-                .fold(0.0_f64, f64::max);
-            if max_sim >= thresh {
-                fuzzy_pts += (max_sim * 60.0).round() as usize;
+        if exact_hits == 0 {
+            for qt in &tok_set {
+                if qt.chars().count() < 4 {
+                    continue;
+                }
+                let thresh = fuzzy_token_threshold(qt);
+                let max_sim = page_tok_set
+                    .iter()
+                    .map(|pt| fuzzy_token_similarity(qt, pt))
+                    .fold(0.0_f64, f64::max);
+                if max_sim >= thresh {
+                    fuzzy_pts += (max_sim * 60.0).round() as usize;
+                }
             }
         }
-        let phrase = !raw_query_norm.is_empty() && norm.contains(raw_query_norm);
-        let score = if phrase { 10_000 } else { 0 } + exact_hits * 100 + fuzzy_pts;
+        let score = exact_hits * 100 + fuzzy_pts;
         if score > best.map(|b| b.0).unwrap_or(0) {
             best = Some((score, i));
         }
@@ -380,15 +413,15 @@ mod tests {
         assert_eq!(b.tfidf_cosine, 0.5);
         assert_eq!(b.tfidf_points, 600.0);
         assert_eq!(b.bm25_raw, 4.0);
-        assert_eq!(b.bm25_points, 120.0);
+        assert_eq!(b.bm25_points, 150.0);
         assert_eq!(b.and_bonus, 250.0);
         assert_eq!(b.filename_bonus, 420.0);
-        assert_eq!(b.final_score, 1390.0);
+        assert_eq!(b.final_score, 1420.0);
         assert_eq!(b.channels, vec!["tfidf", "bm25", "filename"]);
 
         apply_phrase_bonus(&mut b, 750.0);
         assert_eq!(b.phrase_bonus, 750.0);
-        assert_eq!(b.final_score, 2140.0);
+        assert_eq!(b.final_score, 2170.0);
 
         let explained = format_score_explanation(&b);
         assert!(explained.contains("tfidf=0.500"));

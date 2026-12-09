@@ -1,4 +1,6 @@
-use crate::adapters::ml::embeddings::{CLIP_MODEL_ID, TEXT_MODEL_ID};
+use crate::adapters::ml::embeddings::{
+    chunk_paged_text, chunk_plain_text, CLIP_MODEL_ID, TEXT_MODEL_ID,
+};
 use crate::application::resources::{
     apply_background_priority, evaluate_heavy_ml_pause, ResourceGuardStatus, WorkerThrottle,
 };
@@ -8,9 +10,7 @@ use crate::domain::document::{
 };
 use crate::domain::search::tfidf::extract_doc_terms;
 use crate::error::Result;
-use crate::ports::extractor::{
-    CaptionProvider, EmbeddingProvider, FileScanner, OcrProvider, TextExtractor,
-};
+use crate::ports::extractor::{EmbeddingProvider, FileScanner, OcrProvider, TextExtractor};
 use crate::ports::repository::IndexRepository;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,6 @@ pub struct SyncService<'a> {
     scanner: &'a dyn FileScanner,
     extractor: &'a dyn TextExtractor,
     ocr: &'a dyn OcrProvider,
-    captioner: &'a dyn CaptionProvider,
     embeddings: &'a dyn EmbeddingProvider,
     throttle: WorkerThrottle,
 }
@@ -39,7 +38,6 @@ impl<'a> SyncService<'a> {
         scanner: &'a dyn FileScanner,
         extractor: &'a dyn TextExtractor,
         ocr: &'a dyn OcrProvider,
-        captioner: &'a dyn CaptionProvider,
         embeddings: &'a dyn EmbeddingProvider,
     ) -> Self {
         let throttle = WorkerThrottle::new(cfg.settings.resources.max_workers);
@@ -49,16 +47,13 @@ impl<'a> SyncService<'a> {
             scanner,
             extractor,
             ocr,
-            captioner,
             embeddings,
             throttle,
         }
     }
 
     pub fn unload_idle_models(&self) -> usize {
-        let unloaded = self.embeddings.unload_idle_models()
-            + self.ocr.unload_idle_models()
-            + self.captioner.unload_idle_captioner();
+        let unloaded = self.embeddings.unload_idle_models() + self.ocr.unload_idle_models();
         if unloaded > 0 {
             trim_process_heap();
         }
@@ -264,14 +259,15 @@ impl<'a> SyncService<'a> {
                         if allow_heavy_ml && self.cfg.embeddings_enabled && !spawn_images {
                             let _permit = self.throttle.acquire();
                             if !body.trim().is_empty() {
-                                match self.embeddings.embed_document(&body) {
-                                    Ok(vector) => {
+                                let text_chunks = chunk_plain_text(&body);
+                                match self.embeddings.embed_document_chunks(&text_chunks) {
+                                    Ok(vectors) => {
                                         if let Some(hash) = current_hash.as_deref() {
-                                            self.repo.upsert_embedding(
+                                            self.repo.replace_text_embeddings(
                                                 &p_str,
                                                 TEXT_MODEL_ID,
                                                 "text",
-                                                &vector,
+                                                &vectors,
                                                 hash,
                                             )?;
                                         }
@@ -315,6 +311,7 @@ impl<'a> SyncService<'a> {
                 if !content_changed {
                     continue;
                 }
+                let mut paged_texts: Option<Vec<(i64, String)>> = None;
                 let body = if entry.is_dir {
                     String::new()
                 } else if is_paged_doc && entry.size > 0 {
@@ -485,6 +482,12 @@ impl<'a> SyncService<'a> {
                         indexed.len(),
                     )?;
                     content_hashes.insert(p_str.clone(), hash.clone());
+                    paged_texts = Some(
+                        indexed
+                            .iter()
+                            .map(|(n, text, _)| (*n, text.clone()))
+                            .collect(),
+                    );
                     indexed
                         .iter()
                         .map(|(n, text, _)| format!("[Page {n}] {text}"))
@@ -500,23 +503,30 @@ impl<'a> SyncService<'a> {
                     .upsert_document(entry, title, &body, has_body, &terms)?;
                 if allow_heavy_ml && self.cfg.embeddings_enabled && has_body {
                     let _permit = self.throttle.acquire();
-                    match self.embeddings.embed_document(&body) {
-                        Ok(vector) => {
-                            let embed_hash = current_hash
-                                .clone()
-                                .or_else(|| hash_file_blake3(&entry.path).ok());
-                            if let Some(hash) = embed_hash.as_deref() {
-                                self.repo.upsert_embedding(
-                                    &p_str,
-                                    TEXT_MODEL_ID,
-                                    "text",
-                                    &vector,
-                                    hash,
-                                )?;
+                    let text_chunks = if let Some(pages) = paged_texts.as_deref() {
+                        chunk_paged_text(pages)
+                    } else {
+                        chunk_plain_text(&body)
+                    };
+                    if !text_chunks.is_empty() {
+                        match self.embeddings.embed_document_chunks(&text_chunks) {
+                            Ok(vectors) => {
+                                let embed_hash = current_hash
+                                    .clone()
+                                    .or_else(|| hash_file_blake3(&entry.path).ok());
+                                if let Some(hash) = embed_hash.as_deref() {
+                                    self.repo.replace_text_embeddings(
+                                        &p_str,
+                                        TEXT_MODEL_ID,
+                                        "text",
+                                        &vectors,
+                                        hash,
+                                    )?;
+                                }
                             }
-                        }
-                        Err(error) => {
-                            eprintln!("dsearch: document embedding failed for {p_str}: {error}")
+                            Err(error) => {
+                                eprintln!("dsearch: document embedding failed for {p_str}: {error}")
+                            }
                         }
                     }
                 }
@@ -554,7 +564,7 @@ impl<'a> SyncService<'a> {
         })
     }
 
-    pub fn sync_images(&self, retag: bool, limit: usize) -> Result<String> {
+    pub fn sync_images(&self, limit: usize) -> Result<String> {
         if !self.cfg.settings.indexing.images.enabled {
             return Ok(json!({ "status": "disabled", "processed": 0 }).to_string());
         }
@@ -597,7 +607,7 @@ impl<'a> SyncService<'a> {
             } else {
                 HashSet::new()
             };
-            let mut queue: Vec<(FileEntry, bool, bool, bool)> = Vec::new();
+            let mut queue: Vec<(FileEntry, bool, bool)> = Vec::new();
 
             for entry in entries {
                 if entry.is_dir || !self.extractor.is_indexable_image(&entry.path, entry.size) {
@@ -623,30 +633,20 @@ impl<'a> SyncService<'a> {
                     None => queue.push((
                         entry,
                         self.cfg.settings.indexing.images.ocr,
-                        self.cfg.settings.indexing.images.captions,
                         self.cfg.embeddings_enabled,
                     )),
                     Some(ic) if ic.mtime != entry.mtime || ic.size != entry.size => {
                         queue.push((
                             entry,
                             self.cfg.settings.indexing.images.ocr,
-                            self.cfg.settings.indexing.images.captions,
                             self.cfg.embeddings_enabled,
                         ));
                     }
                     Some(_ic) if ocr_pending && self.cfg.settings.indexing.images.ocr => {
-                        queue.push((
-                            entry,
-                            true,
-                            self.cfg.settings.indexing.images.captions,
-                            clip_missing,
-                        ));
+                        queue.push((entry, true, clip_missing));
                     }
                     Some(_ic) if clip_missing || text_missing => {
-                        queue.push((entry, false, false, clip_missing));
-                    }
-                    Some(ic) if retag && ic.caption_text.trim().is_empty() => {
-                        queue.push((entry, false, true, clip_missing));
+                        queue.push((entry, false, clip_missing));
                     }
                     _ => {}
                 }
@@ -657,7 +657,7 @@ impl<'a> SyncService<'a> {
             }
 
             // Process images in sequential model phases per bounded chunk so only one
-            // ML runtime (PP-OCR, captioner, MiniLM, or CLIP vision) is resident in RAM
+            // ML runtime (PP-OCR, MiniLM, or CLIP vision) is resident in RAM
             // at a time, and rebuild the sparse index only once after all models unload.
             let sub_batch_size = self.cfg.image_batch_size.max(1);
             let phase_chunk_size = (sub_batch_size * 8).max(16);
@@ -677,8 +677,8 @@ impl<'a> SyncService<'a> {
                 let mut ocr_map: HashMap<String, String> = HashMap::new();
                 let ocr_candidates: Vec<String> = chunk
                     .iter()
-                    .filter(|(_, need_ocr, _, _)| *need_ocr)
-                    .map(|(entry, _, _, _)| entry.path.to_string_lossy().to_string())
+                    .filter(|(_, need_ocr, _)| *need_ocr)
+                    .map(|(entry, _, _)| entry.path.to_string_lossy().to_string())
                     .collect();
 
                 if !ocr_candidates.is_empty() {
@@ -704,9 +704,9 @@ impl<'a> SyncService<'a> {
                 }
 
                 // Only advance items whose OCR (when needed) was actually claimed and run.
-                let active_items: Vec<&(FileEntry, bool, bool, bool)> = chunk
+                let active_items: Vec<&(FileEntry, bool, bool)> = chunk
                     .iter()
-                    .filter(|(entry, need_ocr, _, _)| {
+                    .filter(|(entry, need_ocr, _)| {
                         let p_str = entry.path.to_string_lossy();
                         if *need_ocr {
                             claimed.contains(p_str.as_ref())
@@ -716,36 +716,17 @@ impl<'a> SyncService<'a> {
                     })
                     .collect();
 
-                // Phase 2: Captioning (only captioner loaded).
-                let mut cap_map: HashMap<String, String> = HashMap::new();
-                let cap_candidates: Vec<String> = active_items
-                    .iter()
-                    .filter(|(_, _, need_cap, _)| *need_cap)
-                    .map(|(entry, _, _, _)| entry.path.to_string_lossy().to_string())
-                    .collect();
-                if !cap_candidates.is_empty() && !paused {
-                    for sub in cap_candidates.chunks(sub_batch_size) {
-                        if self.heavy_ml_guard().paused {
-                            paused = true;
-                            break;
-                        }
-                        cap_map.extend(self.captioner.batch_captions(sub));
-                    }
-                    self.captioner.force_unload_captioner();
-                    trim_process_heap();
-                }
-
-                // Persist OCR/caption metadata and queue embedding work for the next phases.
+                // Persist OCR metadata and queue embedding work for the next phases.
                 let mut text_embed_targets: Vec<(String, String, String)> = Vec::new();
                 let mut clip_embed_targets: Vec<(PathBuf, String, String)> = Vec::new();
                 let mut chunk_processed = 0usize;
 
-                for (entry, need_ocr, need_cap, need_clip) in &active_items {
+                for (entry, need_ocr, need_clip) in &active_items {
                     let p_str = entry.path.to_string_lossy().to_string();
                     let prev_ic = img_cached.get(&p_str);
                     // A missing map entry means inference failed. Preserve any
                     // previous OCR text, but still retain an independent CLIP vector
-                    // and successful caption so one failed model cannot block retrieval.
+                    // so one failed model cannot block retrieval.
                     let ocr_failed = *need_ocr && !ocr_map.contains_key(&p_str);
                     if ocr_failed {
                         eprintln!("dsearch: image OCR failed; leaving {} pending", p_str);
@@ -755,11 +736,7 @@ impl<'a> SyncService<'a> {
                     } else {
                         prev_ic.map(|c| c.ocr_text.clone()).unwrap_or_default()
                     };
-                    let cap_txt = if *need_cap && cap_map.contains_key(&p_str) {
-                        cap_map.get(&p_str).cloned().unwrap_or_default()
-                    } else {
-                        prev_ic.map(|c| c.caption_text.clone()).unwrap_or_default()
-                    };
+                    let cap_txt = prev_ic.map(|c| c.caption_text.clone()).unwrap_or_default();
 
                     let title = entry
                         .path
@@ -807,12 +784,13 @@ impl<'a> SyncService<'a> {
                             paused = true;
                             break;
                         }
-                        match self.embeddings.embed_document(body) {
-                            Ok(vector) => self.repo.upsert_embedding(
+                        let text_chunks = chunk_plain_text(body);
+                        match self.embeddings.embed_document_chunks(&text_chunks) {
+                            Ok(vectors) => self.repo.replace_text_embeddings(
                                 p_str,
                                 TEXT_MODEL_ID,
                                 "text",
-                                &vector,
+                                &vectors,
                                 hash,
                             )?,
                             Err(error) => eprintln!(
@@ -871,9 +849,8 @@ impl<'a> SyncService<'a> {
                 std::thread::sleep(Duration::from_millis(200));
             }
 
-            // Phase 5: Rebuild sparse TF-IDF postings once with all ML models unloaded.
+            // Phase 4: Rebuild sparse TF-IDF postings once with all ML models unloaded.
             self.ocr.force_unload_models();
-            self.captioner.force_unload_captioner();
             self.embeddings.force_unload_models();
             trim_process_heap();
             if processed > 0 {
@@ -1006,6 +983,19 @@ fn hash_file_blake3(path: &Path) -> std::io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn current_rss_bytes() -> u64 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    status
+        .lines()
+        .find_map(|line| {
+            let value = line.strip_prefix("VmRSS:")?.split_whitespace().next()?;
+            value.parse::<u64>().ok().map(|kib| kib * 1024)
+        })
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod integration_tests {
     use super::*;
@@ -1053,14 +1043,6 @@ mod integration_tests {
         }
         fn ocr_boxes(&self, _image_path: &Path) -> Result<Vec<crate::domain::ocr::layout::OcrBox>> {
             Ok(Vec::new())
-        }
-    }
-    impl CaptionProvider for FixtureModels {
-        fn batch_captions(&self, paths: &[String]) -> HashMap<String, String> {
-            paths
-                .iter()
-                .map(|p| (p.clone(), "engineering diagram".into()))
-                .collect()
         }
     }
     impl EmbeddingProvider for FixtureModels {
@@ -1160,18 +1142,17 @@ mod integration_tests {
             settings,
         };
         let repo = SqliteIndexRepository::open(&cfg.db_path).unwrap();
-        let service =
-            SyncService::new(&cfg, &repo, &scanner, &extractor, &models, &models, &models);
+        let service = SyncService::new(&cfg, &repo, &scanner, &extractor, &models, &models);
 
         let first = service.sync(false).unwrap();
         assert_eq!(first.updated, 2);
         assert_eq!(first.pending_images, 1);
-        let image_sync = service.sync_images(false, 0).unwrap();
+        let image_sync = service.sync_images(0).unwrap();
         assert!(image_sync.contains("\"processed\":1"));
         assert!(repo
             .model_job_pending(&root.join("diagram.png").to_string_lossy(), "image_ocr")
             .unwrap());
-        let retry_sync = service.sync_images(false, 0).unwrap();
+        let retry_sync = service.sync_images(0).unwrap();
         assert!(retry_sync.contains("\"processed\":1"));
         assert!(!repo
             .model_job_pending(&root.join("diagram.png").to_string_lossy(), "image_ocr")
@@ -1239,9 +1220,7 @@ mod integration_tests {
             entry(root.join("empty.pdf")),
         ];
         let scanner2 = FixtureScanner(entries_with_empty);
-        let service2 = SyncService::new(
-            &cfg, &repo, &scanner2, &extractor, &models, &models, &models,
-        );
+        let service2 = SyncService::new(&cfg, &repo, &scanner2, &extractor, &models, &models);
         let added = service2.sync(false).unwrap();
         assert!(added.updated >= 2);
         let steady = service2.sync(false).unwrap();
@@ -1280,16 +1259,6 @@ mod integration_tests {
             }
             fn force_unload_models(&self) -> usize {
                 self.push("unload_ocr");
-                1
-            }
-        }
-        impl CaptionProvider for PhaseTracker {
-            fn batch_captions(&self, paths: &[String]) -> HashMap<String, String> {
-                self.push("caption");
-                paths.iter().map(|p| (p.clone(), "caption".into())).collect()
-            }
-            fn force_unload_captioner(&self) -> usize {
-                self.push("unload_caption");
                 1
             }
         }
@@ -1336,7 +1305,6 @@ mod integration_tests {
             events: Mutex::new(Vec::new()),
         };
         let mut settings = crate::config::DsearchSettings::default();
-        settings.indexing.images.captions = true;
         settings.resources.pause_on_battery = false;
         settings.resources.max_cpu_load_per_core = 0.0;
         let cfg = AppConfig {
@@ -1357,17 +1325,13 @@ mod integration_tests {
             settings,
         };
         let repo = SqliteIndexRepository::open(&cfg.db_path).unwrap();
-        let service = SyncService::new(
-            &cfg, &repo, &scanner, &extractor, &tracker, &tracker, &tracker,
-        );
+        let service = SyncService::new(&cfg, &repo, &scanner, &extractor, &tracker, &tracker);
 
-        let res = service.sync_images(false, 0).unwrap();
+        let res = service.sync_images(0).unwrap();
         assert!(res.contains("\"processed\":3"));
 
         let events = tracker.events.lock().unwrap().clone();
         let first_unload_ocr = events.iter().position(|e| *e == "unload_ocr").unwrap();
-        let first_caption = events.iter().position(|e| *e == "caption").unwrap();
-        let first_unload_caption = events.iter().position(|e| *e == "unload_caption").unwrap();
         let first_embed_text = events.iter().position(|e| *e == "embed_text").unwrap();
         let unload_embed_after_text = events
             .iter()
@@ -1380,24 +1344,10 @@ mod integration_tests {
             .position(|e| *e == "embed_images_batch")
             .unwrap();
 
-        assert!(first_unload_ocr < first_caption);
-        assert!(first_unload_caption < first_embed_text);
+        assert!(first_unload_ocr < first_embed_text);
         assert!(unload_embed_after_text < first_embed_clip);
         assert!(!events.contains(&"embed_image_single"));
 
         std::fs::remove_dir_all(root).unwrap();
     }
-}
-
-fn current_rss_bytes() -> u64 {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
-    status
-        .lines()
-        .find_map(|line| {
-            let value = line.strip_prefix("VmRSS:")?.split_whitespace().next()?;
-            value.parse::<u64>().ok().map(|kib| kib * 1024)
-        })
-        .unwrap_or(0)
 }

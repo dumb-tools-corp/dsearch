@@ -31,8 +31,6 @@ pub struct DsearchSettings {
     pub models: ModelsConfig,
     pub resources: ResourceConfig,
     pub watch: WatchConfig,
-    pub web: WebConfig,
-    pub conversations: ConversationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +52,7 @@ pub struct SearchConfig {
     pub excluded_extensions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexingConfig {
     pub pdf: PdfIndexingConfig,
@@ -130,7 +128,6 @@ impl DocumentIndexingConfig {
 pub struct ImageIndexingConfig {
     pub enabled: bool,
     pub ocr: bool,
-    pub captions: bool,
     pub min_file_bytes: u64,
     pub max_file_bytes: u64,
     pub min_dimension: u32,
@@ -151,7 +148,7 @@ pub struct ModelsConfig {
 #[serde(default)]
 pub struct ResourceConfig {
     pub max_inference_threads: usize,
-    /// Unload idle embedding and SmolVLM models from RAM after this many seconds (0 = never).
+    /// Unload idle OCR and embedding models from RAM after this many seconds (0 = never).
     pub model_idle_timeout_seconds: u64,
     /// Maximum concurrent OCR / embedding workers.
     pub max_workers: usize,
@@ -159,36 +156,10 @@ pub struct ResourceConfig {
     pub nice_level: i32,
     /// Put background indexing/ML workers in Linux IDLE IO scheduling class.
     pub ionice_idle: bool,
-    /// Pause heavy ML tasks (OCR, captions, dense embeddings) when running on battery.
+    /// Pause heavy ML tasks (OCR, dense embeddings) when running on battery.
     pub pause_on_battery: bool,
     /// Pause heavy ML tasks when 1-minute load average per CPU core exceeds this threshold (0.0 = disabled).
     pub max_cpu_load_per_core: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WebConfig {
-    pub enabled: bool,
-    pub auto_index: bool,
-    pub minimum_text_length: usize,
-    pub minimum_paragraphs: usize,
-    pub save_readable_snapshot: bool,
-    pub track_visits: bool,
-    pub version_pages: bool,
-    pub max_page_size_mb: usize,
-    pub allow_domains: Vec<String>,
-    pub exclude_domains: Vec<String>,
-    pub exclude_patterns: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ConversationConfig {
-    pub enabled: bool,
-    pub index_messages: bool,
-    pub index_attachments: bool,
-    pub deduplicate: bool,
-    pub capture_ai_chats: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,8 +204,6 @@ impl Default for DsearchSettings {
             models: ModelsConfig::default(),
             resources: ResourceConfig::default(),
             watch: WatchConfig::default(),
-            web: WebConfig::default(),
-            conversations: ConversationConfig::default(),
         }
     }
 }
@@ -281,23 +250,12 @@ impl Default for SearchConfig {
         }
     }
 }
-impl Default for IndexingConfig {
-    fn default() -> Self {
-        Self {
-            pdf: PdfIndexingConfig::default(),
-            notes: NotesIndexingConfig::default(),
-            documents: DocumentIndexingConfig::default(),
-            images: ImageIndexingConfig::default(),
-            embeddings_enabled: false,
-        }
-    }
-}
 impl Default for PdfIndexingConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             ocr_scanned_pages: true,
-            page_limit: 500,
+            page_limit: 2000,
         }
     }
 }
@@ -329,7 +287,6 @@ impl Default for ImageIndexingConfig {
         Self {
             enabled: true,
             ocr: true,
-            captions: false,
             min_file_bytes: 10 * 1024,
             max_file_bytes: 25 * 1024 * 1024,
             min_dimension: 128,
@@ -385,49 +342,6 @@ impl Default for WatchConfig {
         }
     }
 }
-impl Default for WebConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            auto_index: true,
-            minimum_text_length: 800,
-            minimum_paragraphs: 4,
-            save_readable_snapshot: true,
-            track_visits: true,
-            version_pages: true,
-            max_page_size_mb: 10,
-            allow_domains: Vec::new(),
-            exclude_domains: vec![
-                "paypal.com".into(),
-                "stripe.com".into(),
-                "chase.com".into(),
-                "bankofamerica.com".into(),
-                "wellsfargo.com".into(),
-                "accounts.google.com".into(),
-                "login.microsoftonline.com".into(),
-            ],
-            exclude_patterns: vec![
-                "*://*/login*".into(),
-                "*://*/signin*".into(),
-                "*://*/checkout*".into(),
-                "*://*/payment*".into(),
-                "*://*/account*".into(),
-                "*://*/settings*".into(),
-            ],
-        }
-    }
-}
-impl Default for ConversationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            index_messages: true,
-            index_attachments: true,
-            deduplicate: true,
-            capture_ai_chats: true,
-        }
-    }
-}
 
 impl AppConfig {
     pub fn load() -> std::result::Result<Self, String> {
@@ -473,9 +387,6 @@ impl AppConfig {
                 settings.indexing.images.batch_size = value;
             }
         }
-        if let Ok(raw) = env::var("DSEARCH_CAPTIONS") {
-            settings.indexing.images.captions = raw == "1" || raw.eq_ignore_ascii_case("true");
-        }
         if let Ok(raw) = env::var("DSEARCH_PDF_PAGE_LIMIT") {
             if let Ok(value) = raw.parse::<usize>() {
                 settings.indexing.pdf.page_limit = value;
@@ -516,8 +427,8 @@ impl AppConfig {
             .models
             .inference_threads
             .clamp(1, settings.resources.max_inference_threads.clamp(1, 8));
-        settings.indexing.pdf.page_limit = settings.indexing.pdf.page_limit.clamp(1, 500);
-        settings.indexing.notes.page_limit = settings.indexing.notes.page_limit.clamp(1, 500);
+        settings.indexing.pdf.page_limit = settings.indexing.pdf.page_limit.clamp(1, 5000);
+        settings.indexing.notes.page_limit = settings.indexing.notes.page_limit.clamp(1, 2000);
         if settings.indexing.notes.binary.trim().is_empty() {
             settings.indexing.notes.binary = NotesIndexingConfig::default().binary;
         } else {
@@ -546,9 +457,6 @@ impl AppConfig {
         settings.watch.reconcile_interval_seconds =
             settings.watch.reconcile_interval_seconds.clamp(5, 3600);
         settings.watch.poll_interval_ms = settings.watch.poll_interval_ms.clamp(25, 2000);
-        settings.web.minimum_text_length = settings.web.minimum_text_length.clamp(100, 100_000);
-        settings.web.minimum_paragraphs = settings.web.minimum_paragraphs.clamp(1, 500);
-        settings.web.max_page_size_mb = settings.web.max_page_size_mb.clamp(1, 100);
         settings.search.default_limit = settings.search.default_limit.clamp(1, 100);
         settings.search.scan_max_depth = settings.search.scan_max_depth.clamp(1, 32);
         settings.search.scan_max_results = settings.search.scan_max_results.clamp(1, 100_000);

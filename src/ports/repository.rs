@@ -1,4 +1,4 @@
-use crate::domain::document::{CachedImage, FileEntry, IndexStats, SearchHit};
+use crate::domain::document::{CachedImage, EmbeddedChunk, FileEntry, IndexStats, SearchHit};
 use crate::error::Result;
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +13,18 @@ pub trait IndexRepository {
         vector: &[f32],
         hash: &str,
     ) -> Result<()>;
+    fn replace_text_embeddings(
+        &self,
+        path: &str,
+        model_id: &str,
+        modality: &str,
+        chunks: &[EmbeddedChunk],
+        hash: &str,
+    ) -> Result<()>;
+    fn load_pdf_pages_text(&self, path: &str) -> Result<Vec<(i64, String)>> {
+        let _ = path;
+        Ok(Vec::new())
+    }
     fn has_embedding(&self, path: &str, model_id: &str, modality: &str) -> Result<bool>;
     fn load_embedded_paths(&self, model_id: &str, modality: &str) -> Result<HashSet<String>> {
         let _ = (model_id, modality);

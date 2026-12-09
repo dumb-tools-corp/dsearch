@@ -1,6 +1,8 @@
 use crate::adapters::fs::scanner::WalkDirScanner;
 use crate::adapters::fs::text_extract::CompositeTextExtractor;
-use crate::adapters::ml::embeddings::{FastEmbedProvider, CLIP_MODEL_ID, TEXT_MODEL_ID};
+use crate::adapters::ml::embeddings::{
+    chunk_paged_text, chunk_plain_text, FastEmbedProvider, CLIP_MODEL_ID, TEXT_MODEL_ID,
+};
 use crate::adapters::ml::rust_ocr::RustOcrProvider;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
 use crate::application::resources::{
@@ -32,8 +34,6 @@ pub enum IndexAction {
     },
     /// Run local Rust OCR indexing on eligible images
     SyncImages {
-        #[arg(long)]
-        retag: bool,
         #[arg(long, default_value_t = 0)]
         limit: usize,
     },
@@ -64,7 +64,6 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
     let ml = RustOcrProvider::with_idle_timeout(
         cfg.models_dir.clone(),
         cfg.inference_threads,
-        cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
         idle_timeout,
@@ -75,14 +74,14 @@ pub fn run(args: IndexArgs, cfg: &AppConfig) -> Result<()> {
         cfg.inference_threads,
         idle_timeout,
     );
-    let service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &ml, &embeddings);
+    let service = SyncService::new(cfg, &repo, &scanner, &extractor, &ml, &embeddings);
     match args.action {
         IndexAction::Sync { no_images } => {
             let summary = service.sync(!no_images && cfg.settings.indexing.images.enabled)?;
             println!("{}", serde_json::to_string(&summary)?);
         }
-        IndexAction::SyncImages { retag, limit } => {
-            let result = service.sync_images(retag, limit)?;
+        IndexAction::SyncImages { limit } => {
+            let result = service.sync_images(limit)?;
             println!("{result}");
         }
         IndexAction::Embed { limit } => {
@@ -174,10 +173,19 @@ fn embed_existing(
             if repo.has_embedding(path, TEXT_MODEL_ID, "text")? {
                 continue;
             }
+            let pages = repo.load_pdf_pages_text(path)?;
+            let text_chunks = if !pages.is_empty() {
+                chunk_paged_text(&pages)
+            } else {
+                chunk_plain_text(body)
+            };
+            if text_chunks.is_empty() {
+                continue;
+            }
             let _permit = throttle.acquire();
-            match embeddings.embed_document(body) {
-                Ok(vector) => {
-                    repo.upsert_embedding(path, TEXT_MODEL_ID, "text", &vector, hash)?;
+            match embeddings.embed_document_chunks(&text_chunks) {
+                Ok(vectors) => {
+                    repo.replace_text_embeddings(path, TEXT_MODEL_ID, "text", &vectors, hash)?;
                     documents += 1;
                 }
                 Err(error) => {

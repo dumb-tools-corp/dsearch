@@ -1,7 +1,7 @@
 use crate::domain::search::tokenizer::tokenize_content;
 use std::collections::HashMap;
 
-pub const MAX_DOC_TERMS: usize = 600;
+pub const MAX_DOC_TERMS: usize = 4_000;
 
 /// Extract sublinear TF weights for exact unigrams (`w:`), bigrams (`b:`), and visual captions.
 pub fn extract_doc_terms(title: &str, body: &str, caption_text: &str) -> Vec<(String, f64)> {

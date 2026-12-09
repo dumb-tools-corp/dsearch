@@ -6,6 +6,7 @@ use crate::application::query_service::{
 use crate::config::AppConfig;
 use crate::domain::search::filters::ParsedQuery;
 use crate::domain::search::ranker::{collapse_whitespace, format_score_explanation};
+use crate::domain::search::tokenizer::tokenize_content;
 use crate::error::{DsearchError, Result};
 use clap::Args;
 use std::io::IsTerminal;
@@ -140,7 +141,7 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
 
     let parsed = ParsedQuery::parse(raw_query);
     let results = if args.mode == "all" {
-        unified_search(cfg, raw_query, limit, semantic, args.explain)?
+        unified_search(cfg, raw_query, limit, semantic, args.explain, args.json)?
     } else if !cfg.db_path.exists() {
         Vec::new()
     } else {
@@ -192,12 +193,7 @@ pub fn run(args: SearchArgs, cfg: &AppConfig) -> Result<()> {
         return Ok(());
     }
 
-    let highlight_terms: Vec<String> = parsed
-        .text
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
-        .filter(|t| t.chars().count() >= 2)
-        .collect();
+    let highlight_terms: Vec<String> = tokenize_content(&parsed.text);
 
     print_human_results(
         &results,

@@ -1,7 +1,5 @@
 use super::SqliteIndexRepository;
-use crate::adapters::fs::text_extract::{
-    is_note_document_path, is_office_document_path, is_plain_text_path, render_document_preview,
-};
+use crate::adapters::fs::text_extract::{is_note_document_path, is_plain_text_path};
 use crate::domain::document::{is_image_extension, SearchHit};
 use crate::domain::search::ranker::{
     apply_phrase_bonus, best_pdf_page, collapse_whitespace, compute_lexical_breakdown,
@@ -18,10 +16,9 @@ impl SqliteIndexRepository {
     pub(super) fn list_recent_files_impl(&self, limit: usize) -> Result<Vec<SearchHit>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT f.path, f.mtime, f.size, f.is_dir,
-                    COALESCE(substr(files_fts.body, 1, 220), '')
+            "SELECT f.path, f.mtime, f.size, f.is_dir, COALESCE(dm.has_body, 0)
              FROM files f
-             LEFT JOIN files_fts ON files_fts.path = f.path
+             LEFT JOIN doc_meta dm ON dm.path = f.path
              ORDER BY f.mtime DESC
              LIMIT ?1",
         )?;
@@ -31,12 +28,12 @@ impl SqliteIndexRepository {
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)? != 0,
-                r.get::<_, String>(4)?,
+                r.get::<_, i64>(4)? != 0,
             ))
         })?;
         let mut hits = Vec::new();
         for row in rows {
-            let (path, mtime, size, is_dir, body) = row?;
+            let (path, mtime, size, is_dir, has_body) = row?;
             let is_img = !is_dir && is_image_extension(Path::new(&path));
             let name = Path::new(&path)
                 .file_name()
@@ -47,7 +44,7 @@ impl SqliteIndexRepository {
                 "dir"
             } else if is_img {
                 "image"
-            } else if !body.trim().is_empty() {
+            } else if has_body {
                 "doc"
             } else {
                 "file"
@@ -61,7 +58,7 @@ impl SqliteIndexRepository {
                 fts: 0.0,
                 coverage: 1.0,
                 phrase: false,
-                snippet: collapse_whitespace(&body),
+                snippet: String::new(),
                 is_dir,
                 page: None,
                 line: None,
@@ -90,103 +87,170 @@ impl SqliteIndexRepository {
         if query_vector.is_empty() || query_vector.iter().any(|v| !v.is_finite()) {
             return Ok(Vec::new());
         }
+        let query_norm = query_vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if query_norm <= f32::EPSILON {
+            return Ok(Vec::new());
+        }
+
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT ev.path, ev.dimensions, ev.vector, f.is_dir, f.mtime, f.size,
-                    COALESCE(substr(files_fts.body, 1, 320), '')
+            "SELECT ev.path, ev.page_no, ev.snippet, ev.dimensions, ev.vector,
+                    f.is_dir, f.mtime, f.size
              FROM embedding_vectors ev
              JOIN files f ON f.path = ev.path
-             LEFT JOIN files_fts ON files_fts.path = ev.path
              WHERE ev.model_id = ?1 AND ev.modality = ?2",
         )?;
         let rows = stmt.query_map(params![model_id, modality], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, usize>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, i64>(3)? != 0,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, String>(6)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, usize>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
-        let mut scored = Vec::new();
-        let query_norm = query_vector.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if query_norm <= f32::EPSILON {
-            return Ok(Vec::new());
+
+        struct BestChunk {
+            similarity: f32,
+            page_no: Option<i64>,
+            snippet: String,
+            is_dir: bool,
+            mtime: i64,
+            size: i64,
         }
+        let mut best_by_path: HashMap<String, BestChunk> = HashMap::new();
+
         for row in rows {
-            let (path, dimensions, bytes, is_dir, mtime, size, snippet) = row?;
+            let (path, page_no, chunk_snippet, dimensions, bytes, is_dir, mtime, size) = row?;
             if dimensions != query_vector.len() || bytes.len() != dimensions * 4 {
                 continue;
             }
-            let vector: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            if vector.iter().any(|v| !v.is_finite()) {
+            let mut dot = 0.0f32;
+            let mut norm_sq = 0.0f32;
+            let mut valid = true;
+            let (chunks, _) = bytes.as_chunks::<4>();
+            for (q, chunk) in query_vector.iter().zip(chunks) {
+                let v = f32::from_le_bytes(*chunk);
+                if !v.is_finite() {
+                    valid = false;
+                    break;
+                }
+                dot += q * v;
+                norm_sq += v * v;
+            }
+            if !valid {
                 continue;
             }
-            let vector_norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let vector_norm = norm_sq.sqrt();
             if vector_norm <= f32::EPSILON {
                 continue;
             }
-            let dot = query_vector
-                .iter()
-                .zip(&vector)
-                .map(|(a, b)| a * b)
-                .sum::<f32>();
             let similarity = (dot / (query_norm * vector_norm)).clamp(-1.0, 1.0);
-            let name = Path::new(&path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path)
-                .to_string();
-            let is_image = !is_dir && is_image_extension(Path::new(&path));
-            let sim_f64 = f64::from(similarity);
-            let snippet = {
-                let clean = collapse_whitespace(&snippet);
-                let mut out: String = clean.chars().take(160).collect();
-                if clean.chars().count() > 160 {
-                    out.push('…');
-                }
-                out
-            };
-            scored.push(SearchHit {
-                path,
-                name,
-                source: if is_dir {
-                    "dir"
-                } else if is_image {
-                    "image"
-                } else {
-                    "doc"
-                }
-                .into(),
-                score: sim_f64,
-                vec: round3(sim_f64),
-                fts: 0.0,
-                coverage: 1.0,
-                phrase: false,
-                snippet,
-                is_dir,
-                page: None,
-                line: None,
-                preview: String::new(),
-                mtime: Some(mtime),
-                size: Some(size.max(0) as u64),
-                explain: Some(ScoreBreakdown {
-                    dense_vector_sim: round3(sim_f64),
-                    final_score: round3(sim_f64),
-                    coverage: 1.0,
-                    coverage_multiplier: 1.0,
-                    channels: vec![format!("vector:{modality}")],
-                    ..ScoreBreakdown::default()
-                }),
-            });
+            let min_similarity = if modality == "clip" { 0.22f32 } else { 0.30f32 };
+            if similarity < min_similarity {
+                continue;
+            }
+
+            let replace = best_by_path
+                .get(&path)
+                .map(|prev| similarity > prev.similarity)
+                .unwrap_or(true);
+            if replace {
+                best_by_path.insert(
+                    path,
+                    BestChunk {
+                        similarity,
+                        page_no,
+                        snippet: chunk_snippet,
+                        is_dir,
+                        mtime,
+                        size,
+                    },
+                );
+            }
         }
+
+        let mut scored: Vec<SearchHit> = best_by_path
+            .into_iter()
+            .map(|(path, best)| {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                let is_image = !best.is_dir && is_image_extension(Path::new(&path));
+                let sim_f64 = f64::from(best.similarity);
+                let snippet = {
+                    let clean = collapse_whitespace(&best.snippet);
+                    let mut out: String = clean.chars().take(160).collect();
+                    if clean.chars().count() > 160 {
+                        out.push('…');
+                    }
+                    out
+                };
+                SearchHit {
+                    path,
+                    name,
+                    source: if best.is_dir {
+                        "dir"
+                    } else if is_image {
+                        "image"
+                    } else {
+                        "doc"
+                    }
+                    .into(),
+                    score: sim_f64,
+                    vec: round3(sim_f64),
+                    fts: 0.0,
+                    coverage: 1.0,
+                    phrase: false,
+                    snippet,
+                    is_dir: best.is_dir,
+                    page: best.page_no,
+                    line: None,
+                    preview: String::new(),
+                    mtime: Some(best.mtime),
+                    size: Some(best.size.max(0) as u64),
+                    explain: Some(ScoreBreakdown {
+                        dense_vector_sim: round3(sim_f64),
+                        final_score: round3(sim_f64),
+                        coverage: 1.0,
+                        coverage_multiplier: 1.0,
+                        channels: vec![format!("vector:{modality}")],
+                        ..ScoreBreakdown::default()
+                    }),
+                }
+            })
+            .collect();
+
         scored.sort_by(|a, b| b.score.total_cmp(&a.score));
         scored.truncate(limit.max(1));
+
+        // Populate OCR snippets for top CLIP image hits via indexed PK lookup (O(log N)).
+        for hit in &mut scored {
+            if hit.snippet.is_empty() && hit.source == "image" {
+                if let Ok(Some(ocr_text)) = conn
+                    .query_row(
+                        "SELECT ocr_text FROM image_cache WHERE path = ?1",
+                        params![hit.path],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    let clean = collapse_whitespace(&ocr_text);
+                    if !clean.is_empty() {
+                        let mut out: String = clean.chars().take(160).collect();
+                        if clean.chars().count() > 160 {
+                            out.push('…');
+                        }
+                        hit.snippet = out;
+                    }
+                }
+            }
+        }
         Ok(scored)
     }
 
@@ -217,7 +281,23 @@ impl SqliteIndexRepository {
         let (cos_scores, mut matched_slots) =
             score_sparse_postings(&conn, &raw_weights, &term_slots)?;
         let fts_hits = search_fts_bm25(&conn, &unique_toks, limit, &mut matched_slots);
-        let trigram_hits = search_trigram_pages(&conn, &unique_toks, limit, &mut matched_slots);
+        // Only run OCR-typo trigram search when exact FTS results are sparse OR for tokens
+        // that missed `idf_stats` completely (likely typos / OCR slips), avoiding wasted
+        // line-by-line fuzzy scans on clean digital textbook queries.
+        let trigram_tokens: Vec<String> = if fts_hits.len() < 5 {
+            unique_toks.clone()
+        } else {
+            unique_toks
+                .iter()
+                .filter(|t| !raw_weights.contains_key(&format!("w:{t}")))
+                .cloned()
+                .collect()
+        };
+        let trigram_hits = if trigram_tokens.is_empty() {
+            HashMap::new()
+        } else {
+            search_trigram_pages(&conn, &trigram_tokens, limit, &mut matched_slots)
+        };
 
         let total_slots = unique_toks.len().max(1) as f64;
         let mut candidates: HashSet<String> = HashSet::new();
@@ -317,31 +397,13 @@ impl SqliteIndexRepository {
         }
 
         scored.sort_by(|a, b| b.score.total_cmp(&a.score));
-        scored.truncate(35);
+        scored.truncate(limit.saturating_mul(2).clamp(40, 120));
 
         let raw_query_norm = collapse_whitespace(&q_lower);
         enrich_search_hits(&conn, &mut scored, &raw_query_norm, &q_tokens);
 
         scored.sort_by(|a, b| b.score.total_cmp(&a.score));
         scored.truncate(limit);
-
-        // Only render previews for the final visible result set, never every
-        // candidate document considered during ranking.
-        let cache_dir = self.db_path.parent().unwrap_or_else(|| Path::new("."));
-        for item in &mut scored {
-            if item.preview.is_empty() {
-                let p = Path::new(&item.path);
-                let is_note = is_note_document_path(p);
-                let is_office = is_office_document_path(p);
-                if item.page.is_some() || is_note || is_office {
-                    if let Some(preview) =
-                        render_document_preview(p, item.page, cache_dir, "scrvn2write")
-                    {
-                        item.preview = preview;
-                    }
-                }
-            }
-        }
         Ok(scored)
     }
 }
@@ -514,11 +576,13 @@ fn expand_sparse_query(
     Ok((raw_weights, term_slots))
 }
 
+type SparseScoreResult = (HashMap<String, f64>, HashMap<String, HashSet<String>>);
+
 fn score_sparse_postings(
     conn: &Connection,
     raw_weights: &HashMap<String, f64>,
     term_slots: &HashMap<String, HashSet<String>>,
-) -> Result<(HashMap<String, f64>, HashMap<String, HashSet<String>>)> {
+) -> Result<SparseScoreResult> {
     let mut cos_scores: HashMap<String, f64> = HashMap::new();
     let mut matched_slots: HashMap<String, HashSet<String>> = HashMap::new();
 
@@ -542,6 +606,30 @@ fn score_sparse_postings(
     Ok((cos_scores, matched_slots))
 }
 
+fn format_fts_term(tok: &str) -> String {
+    if tok.chars().count() >= 4 {
+        format!("\"{tok}\"*")
+    } else {
+        format!("\"{tok}\"")
+    }
+}
+
+fn select_fts_tokens(unique_toks: &[String], max_tokens: usize) -> Vec<String> {
+    if unique_toks.len() <= max_tokens {
+        return unique_toks.to_vec();
+    }
+    let mut ranked: Vec<(usize, &String)> = unique_toks.iter().enumerate().collect();
+    ranked.sort_by(|a, b| {
+        b.1.chars()
+            .count()
+            .cmp(&a.1.chars().count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.truncate(max_tokens);
+    ranked.sort_by_key(|(idx, _)| *idx);
+    ranked.into_iter().map(|(_, t)| t.clone()).collect()
+}
+
 fn search_fts_bm25(
     conn: &Connection,
     unique_toks: &[String],
@@ -549,11 +637,8 @@ fn search_fts_bm25(
     matched_slots: &mut HashMap<String, HashSet<String>>,
 ) -> HashMap<String, (f64, String, bool)> {
     let mut fts_hits: HashMap<String, (f64, String, bool)> = HashMap::new();
-    let quoted: Vec<String> = unique_toks
-        .iter()
-        .take(10)
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
+    let selected = select_fts_tokens(unique_toks, 18);
+    let quoted: Vec<String> = selected.iter().map(|t| format_fts_term(t)).collect();
 
     if quoted.is_empty() {
         return fts_hits;
@@ -570,7 +655,7 @@ fn search_fts_bm25(
         }
         if let Ok(mut stmt) = conn.prepare(
             "SELECT path,
-                    bm25(files_fts, 10.0, 1.0) AS rank,
+                    bm25(files_fts, 0.0, 10.0, 1.0) AS rank,
                     snippet(files_fts, 2, '', '', '…', 18) AS snip
              FROM files_fts
              WHERE files_fts MATCH ?1
@@ -601,7 +686,7 @@ fn search_fts_bm25(
                         matched_slots
                             .entry(path)
                             .or_default()
-                            .extend(unique_toks.iter().take(10).cloned());
+                            .extend(selected.iter().cloned());
                     }
                 }
             }
@@ -713,38 +798,138 @@ fn search_trigram_pages(
     out
 }
 
+fn query_candidate_pdf_pages(
+    conn: &Connection,
+    path: &str,
+    raw_query_norm: &str,
+    q_tokens: &[String],
+) -> Vec<(i64, String, String)> {
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = q_tokens
+        .iter()
+        .filter(|t| seen.insert((*t).clone()))
+        .cloned()
+        .collect();
+    let selected = select_fts_tokens(&unique, 16);
+    if selected.is_empty() {
+        return Vec::new();
+    }
+
+    let mut fts_queries: Vec<String> = Vec::new();
+    if raw_query_norm.chars().count() >= 6 && selected.len() >= 2 {
+        let escaped_phrase = raw_query_norm.replace('"', " ");
+        fts_queries.push(format!("\"{escaped_phrase}\""));
+    }
+    let terms: Vec<String> = selected.iter().map(|t| format_fts_term(t)).collect();
+    fts_queries.push(terms.join(" AND "));
+    if terms.len() > 1 {
+        fts_queries.push(terms.join(" OR "));
+    }
+
+    for fts_q in fts_queries {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.page_no, p.body, p.preview_path
+             FROM pdf_pages_fts f
+             JOIN pdf_pages p ON p.path = f.path AND p.page_no = f.page_no
+             WHERE f.path = ?1 AND pdf_pages_fts MATCH ?2
+             ORDER BY bm25(pdf_pages_fts)
+             LIMIT 12",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![path, fts_q], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                let pages: Vec<(i64, String, String)> = rows.flatten().collect();
+                if !pages.is_empty() {
+                    return pages;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn enrich_search_hits(
     conn: &Connection,
     scored: &mut [SearchHit],
     raw_query_norm: &str,
     q_tokens: &[String],
 ) {
-    for item in scored {
-        if let Ok(Some((title, body))) = conn
-            .query_row(
-                "SELECT title, body FROM files_fts WHERE path = ?1",
-                params![item.path],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-        {
-            let (phrase_hit, best_snip) =
-                inspect_passage_and_phrase(&title, &body, raw_query_norm, q_tokens, &item.snippet);
-            item.phrase = phrase_hit;
-            item.snippet = best_snip;
-            if phrase_hit {
-                item.score = round2(item.score + 750.0);
-                if let Some(ref mut explain) = item.explain {
-                    apply_phrase_bonus(explain, 750.0);
+    // Batch-load `files_fts` rows for non-paged candidates in ONE scan instead of
+    // N separate scans over the unindexed `files_fts.path` column.
+    let needed_non_paged: HashSet<&str> = scored
+        .iter()
+        .filter(|item| {
+            let p = Path::new(&item.path);
+            !item.path.to_ascii_lowercase().ends_with(".pdf") && !is_note_document_path(p)
+        })
+        .map(|item| item.path.as_str())
+        .collect();
+
+    let mut fts_bodies: HashMap<String, (String, String)> =
+        HashMap::with_capacity(needed_non_paged.len());
+    if !needed_non_paged.is_empty() {
+        let placeholders = (0..needed_non_paged.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT path, title, body FROM files_fts WHERE path IN ({placeholders})"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            let params_vec: Vec<&dyn rusqlite::ToSql> = needed_non_paged
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    fts_bodies.insert(row.0, (row.1, row.2));
                 }
             }
-            if is_plain_text_path(Path::new(&item.path)) {
-                item.line = locate_match_line(&body, raw_query_norm, q_tokens).map(|n| n as i64);
+        }
+    }
+
+    for item in scored {
+        let item_path = Path::new(&item.path);
+        let is_paged =
+            item.path.to_ascii_lowercase().ends_with(".pdf") || is_note_document_path(item_path);
+
+        if !is_paged {
+            if let Some((title, body)) = fts_bodies.get(&item.path) {
+                let (phrase_hit, best_snip) = inspect_passage_and_phrase(
+                    title,
+                    body,
+                    raw_query_norm,
+                    q_tokens,
+                    &item.snippet,
+                );
+                item.phrase = phrase_hit;
+                item.snippet = best_snip;
+                if phrase_hit {
+                    item.score = round2(item.score + 750.0);
+                    if let Some(ref mut explain) = item.explain {
+                        apply_phrase_bonus(explain, 750.0);
+                    }
+                }
+                if is_plain_text_path(item_path) {
+                    item.line = locate_match_line(body, raw_query_norm, q_tokens).map(|n| n as i64);
+                }
             }
+            continue;
         }
 
-        let item_path = Path::new(&item.path);
-        if item.path.to_ascii_lowercase().ends_with(".pdf") || is_note_document_path(item_path) {
+        let mut pages = query_candidate_pdf_pages(conn, &item.path, raw_query_norm, q_tokens);
+        if pages.is_empty() {
+            // Fallback for OCR typo matches (trigram) where exact pdf_pages_fts missed.
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT page_no, body, preview_path FROM pdf_pages WHERE path = ?1 ORDER BY page_no",
             ) {
@@ -755,20 +940,26 @@ fn enrich_search_hits(
                         r.get::<_, String>(2)?,
                     ))
                 }) {
-                    let pages: Vec<(i64, String, String)> = rows.flatten().collect();
-                    if let Some(i) = best_pdf_page(&pages, raw_query_norm, q_tokens) {
-                        let (page_no, page_body, preview) = &pages[i];
-                        item.page = Some(*page_no);
-                        if !preview.is_empty() {
-                            item.preview = preview.clone();
-                        }
-                        let (page_phrase, page_snip) =
-                            inspect_passage_and_phrase("", page_body, raw_query_norm, q_tokens, "");
-                        if !page_snip.is_empty() {
-                            item.snippet = page_snip;
-                        }
-                        item.phrase = item.phrase || page_phrase;
-                    }
+                    pages = rows.flatten().collect();
+                }
+            }
+        }
+        if let Some(i) = best_pdf_page(&pages, raw_query_norm, q_tokens) {
+            let (page_no, page_body, preview) = &pages[i];
+            item.page = Some(*page_no);
+            if !preview.is_empty() {
+                item.preview = preview.clone();
+            }
+            let (page_phrase, page_snip) =
+                inspect_passage_and_phrase("", page_body, raw_query_norm, q_tokens, "");
+            if !page_snip.is_empty() {
+                item.snippet = page_snip;
+            }
+            if page_phrase && !item.phrase {
+                item.phrase = true;
+                item.score = round2(item.score + 750.0);
+                if let Some(ref mut explain) = item.explain {
+                    apply_phrase_bonus(explain, 750.0);
                 }
             }
         }
@@ -842,6 +1033,235 @@ mod tests {
         let hits2 = repo.search("polar integral", 10, "content").unwrap();
         assert_eq!(hits2.len(), 1, "expected trigram match for 'polor Integrelk'");
         assert_eq!(hits2[0].page, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_search_uses_maxsim_per_file_and_returns_best_chunk_page_and_snippet() {
+        use crate::domain::document::EmbeddedChunk;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dsearch-chunk-maxsim-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let repo = SqliteIndexRepository::open(&db).unwrap();
+
+        let pdf_path = dir.join("thermo.pdf");
+        let pdf_str = pdf_path.to_string_lossy().to_string();
+        let entry = FileEntry {
+            path: PathBuf::from(&pdf_str),
+            is_dir: false,
+            mtime: 100,
+            size: 4096,
+            dev: 1,
+            ino: 77,
+        };
+        repo.upsert_document(&entry, "thermo.pdf", "body", true, &[])
+            .unwrap();
+
+        repo.replace_text_embeddings(
+            &pdf_str,
+            "all-minilm-l6-v2-q",
+            "text",
+            &[
+                EmbeddedChunk {
+                    chunk_index: 0,
+                    page_no: Some(1),
+                    snippet: "Preface and table of contents".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                },
+                EmbeddedChunk {
+                    chunk_index: 1,
+                    page_no: Some(42),
+                    snippet: "Carnot cycle efficiency equals 1 minus Tc over Th".into(),
+                    vector: vec![0.0, 1.0, 0.0],
+                },
+                EmbeddedChunk {
+                    chunk_index: 2,
+                    page_no: Some(99),
+                    snippet: "Appendix steam tables".into(),
+                    vector: vec![0.0, 0.0, 1.0],
+                },
+            ],
+            "hash-v1",
+        )
+        .unwrap();
+
+        let hits = repo
+            .semantic_search(&[0.0, 1.0, 0.0], "all-minilm-l6-v2-q", "text", 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "chunks from one file must deduplicate via MaxSim");
+        assert_eq!(hits[0].path, pdf_str);
+        assert_eq!(hits[0].page, Some(42));
+        assert!(hits[0].snippet.contains("Carnot cycle"));
+        assert!((hits[0].score - 1.0).abs() < 1e-5);
+
+        // Replacing with fewer chunks must delete stale trailing chunks.
+        repo.replace_text_embeddings(
+            &pdf_str,
+            "all-minilm-l6-v2-q",
+            "text",
+            &[EmbeddedChunk {
+                chunk_index: 0,
+                page_no: Some(1),
+                snippet: "Updated single page".into(),
+                vector: vec![1.0, 0.0, 0.0],
+            }],
+            "hash-v2",
+        )
+        .unwrap();
+        let after_shrink = repo
+            .semantic_search(&[0.0, 1.0, 0.0], "all-minilm-l6-v2-q", "text", 10)
+            .unwrap();
+        assert!(
+            after_shrink.is_empty(),
+            "orthogonal chunk below similarity floor should be filtered out"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v9_to_v10_preserves_clip_and_drops_old_text_vectors() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsearch-schema-v10-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 9;
+                 CREATE TABLE embedding_vectors (
+                     path TEXT NOT NULL, model_id TEXT NOT NULL, modality TEXT NOT NULL,
+                     dimensions INTEGER NOT NULL, vector BLOB NOT NULL,
+                     content_hash TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                     PRIMARY KEY(path, model_id, modality)
+                 );",
+            )
+            .unwrap();
+            let vec_bytes: Vec<u8> = [1.0f32, 0.0, 0.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            conn.execute(
+                "INSERT INTO embedding_vectors(path,model_id,modality,dimensions,vector,content_hash)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/tmp/a.png", "clip-vit-b32", "clip", 3i64, vec_bytes, "h-img"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO embedding_vectors(path,model_id,modality,dimensions,vector,content_hash)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/tmp/a.pdf", "all-minilm-l6-v2-q", "text", 3i64, vec_bytes, "h-doc"],
+            )
+            .unwrap();
+        }
+
+        let repo = SqliteIndexRepository::open(&db).unwrap();
+        assert!(repo
+            .has_embedding("/tmp/a.png", "clip-vit-b32", "clip")
+            .unwrap());
+        assert!(!repo
+            .has_embedding("/tmp/a.pdf", "all-minilm-l6-v2-q", "text")
+            .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_pages_fts_finds_deep_page_phrase_and_awards_phrase_bonus() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsearch-deep-pdf-phrase-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let repo = SqliteIndexRepository::open(&db).unwrap();
+
+        let pdf_path = dir.join("thermo.pdf");
+        let pdf_str = pdf_path.to_string_lossy().to_string();
+        let filler = "General thermodynamics introduction and enthalpy tables. ".repeat(1_000);
+        let target_page =
+            "The 1 kg sample of moist air is taken as the closed system. The system pressure remains constant at 1 bar.";
+        let full_body = format!("[Page 1] {filler}\n[Page 612] {target_page}");
+        let entry = FileEntry {
+            path: PathBuf::from(&pdf_str),
+            is_dir: false,
+            mtime: 100,
+            size: 120_000,
+            dev: 1,
+            ino: 88,
+        };
+        repo.upsert_document(&entry, "thermo.pdf", &full_body, true, &[])
+            .unwrap();
+        repo.replace_pdf_pages(
+            &pdf_str,
+            &[
+                (1, filler, String::new()),
+                (612, target_page.to_string(), String::new()),
+            ],
+            "hash-thermo",
+        )
+        .unwrap();
+        repo.rebuild_sparse_index_if_needed(true).unwrap();
+
+        let hits = repo
+            .search(
+                "The 1 kg sample of moist air is taken as the closed system",
+                10,
+                "content",
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, Some(612));
+        assert!(hits[0].phrase);
+        assert!(hits[0].snippet.to_ascii_lowercase().contains("moist air"));
+        assert!(hits[0].explain.as_ref().unwrap().phrase_bonus >= 750.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v10_to_v11_drops_unused_ai_and_web_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsearch-schema-v11-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 10;
+                 CREATE TABLE conversations(id TEXT PRIMARY KEY);
+                 CREATE TABLE messages(id TEXT PRIMARY KEY);
+                 CREATE TABLE web_pages(id INTEGER PRIMARY KEY);
+                 CREATE TABLE web_visits(id INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+        }
+
+        let _repo = SqliteIndexRepository::open(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='table' AND name IN ('conversations','messages','web_pages','web_visits')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

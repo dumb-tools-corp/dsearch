@@ -39,7 +39,6 @@ pub fn run(args: OcrArgs, cfg: &AppConfig) -> Result<()> {
     let ocr = RustOcrProvider::new(
         cfg.models_dir.clone(),
         cfg.inference_threads,
-        cfg.settings.indexing.images.captions,
         cfg.settings.models.ocr_printed.clone().into(),
         cfg.settings.models.ocr_formula.clone().into(),
     )

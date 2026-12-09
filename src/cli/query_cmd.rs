@@ -60,6 +60,29 @@ pub fn run(args: QueryArgs, cfg: &AppConfig) -> Result<()> {
         );
         let service = QueryService::new(&repo, &embeddings);
         let mut hits = service.search_parsed(&parsed, limit, &args.mode, semantic)?;
+        if !args.plain {
+            let note_bin = cfg.settings.indexing.notes.binary.as_str();
+            for hit in &mut hits {
+                if hit.preview.is_empty() && !hit.is_dir {
+                    let p = std::path::Path::new(&hit.path);
+                    if hit.page.is_some()
+                        || crate::adapters::fs::text_extract::is_note_document_path(p)
+                        || crate::adapters::fs::text_extract::is_office_document_path(p)
+                    {
+                        if let Some(preview) =
+                            crate::adapters::fs::text_extract::render_document_preview(
+                                p,
+                                hit.page,
+                                &cfg.state_dir,
+                                note_bin,
+                            )
+                        {
+                            hit.preview = preview;
+                        }
+                    }
+                }
+            }
+        }
         if !args.explain {
             for hit in &mut hits {
                 hit.explain = None;

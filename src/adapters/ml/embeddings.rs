@@ -4,6 +4,7 @@
 //! the matching CLIP ViT-B/32 text and vision towers, which share one vector
 //! space. No model is loaded until an embedding operation is requested.
 use crate::application::resources::IdleSlot;
+use crate::domain::document::EmbeddedChunk;
 use crate::error::{DsearchError, Result};
 use crate::ports::extractor::EmbeddingProvider;
 use fastembed::{
@@ -15,8 +16,10 @@ use std::time::{Duration, Instant};
 
 pub const TEXT_MODEL_ID: &str = "all-minilm-l6-v2-q";
 pub const CLIP_MODEL_ID: &str = "clip-vit-b32";
-const DOCUMENT_CHUNK_CHARS: usize = 1_200;
-const MAX_DOCUMENT_CHUNKS: usize = 8;
+const CHUNK_TARGET_CHARS: usize = 1_200;
+const CHUNK_OVERLAP_CHARS: usize = 150;
+const MAX_CHUNKS_PER_DOC: usize = 4_096;
+const EMBED_BATCH_SIZE: usize = 16;
 
 pub struct FastEmbedProvider {
     cache_dir: PathBuf,
@@ -129,24 +132,114 @@ fn normalise_mean(vectors: Vec<Vec<f32>>) -> Result<Vec<f32>> {
     Ok(mean)
 }
 
-fn chunks(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= DOCUMENT_CHUNK_CHARS {
-        return vec![text.to_string()];
+fn normalise_one(mut vector: Vec<f32>) -> Result<Vec<f32>> {
+    if vector.is_empty() || vector.iter().any(|v| !v.is_finite()) {
+        return Err(DsearchError::ExternalTool(
+            "embedding model returned an empty or non-finite vector".into(),
+        ));
     }
-    let total_chunks = chars
-        .len()
-        .div_ceil(DOCUMENT_CHUNK_CHARS)
-        .min(MAX_DOCUMENT_CHUNKS);
-    let mut out = Vec::with_capacity(total_chunks);
-    for index in 0..total_chunks {
-        let start = if total_chunks == MAX_DOCUMENT_CHUNKS {
-            index * (chars.len() - DOCUMENT_CHUNK_CHARS) / (MAX_DOCUMENT_CHUNKS - 1)
+    let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for value in &mut vector {
+            *value /= norm;
+        }
+    }
+    Ok(vector)
+}
+
+fn find_break_point(chars: &[char], start: usize, hard_end: usize) -> usize {
+    let min_break = start + (hard_end - start) * 3 / 4;
+    for i in (min_break + 1..hard_end).rev() {
+        if chars[i - 1] == '\n' && chars[i] == '\n' {
+            return i + 1;
+        }
+    }
+    for i in (min_break..hard_end).rev() {
+        if chars[i] == '\n' {
+            return i + 1;
+        }
+    }
+    for i in (min_break..hard_end.saturating_sub(1)).rev() {
+        if matches!(chars[i], '.' | '?' | '!') && chars[i + 1].is_whitespace() {
+            return i + 1;
+        }
+    }
+    for i in (min_break..hard_end).rev() {
+        if chars[i].is_whitespace() {
+            return i;
+        }
+    }
+    hard_end
+}
+
+pub fn split_with_overlap(
+    text: &str,
+    target_chars: usize,
+    overlap_chars: usize,
+    max_chunks: usize,
+) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chunks == 0 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= target_chars {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() && out.len() < max_chunks {
+        let hard_end = (start + target_chars).min(chars.len());
+        let end = if hard_end == chars.len() {
+            hard_end
         } else {
-            index * DOCUMENT_CHUNK_CHARS
+            find_break_point(&chars, start, hard_end)
         };
-        let end = (start + DOCUMENT_CHUNK_CHARS).min(chars.len());
-        out.push(chars[start..end].iter().collect());
+        let piece: String = chars[start..end].iter().collect();
+        let piece_trimmed = piece.trim();
+        if !piece_trimmed.is_empty() {
+            out.push(piece_trimmed.to_string());
+        }
+        if end >= chars.len() {
+            break;
+        }
+        let next_start = end.saturating_sub(overlap_chars);
+        start = if next_start <= start { end } else { next_start };
+        while start < chars.len() && chars[start].is_whitespace() {
+            start += 1;
+        }
+    }
+    out
+}
+
+pub fn chunk_plain_text(text: &str) -> Vec<(Option<i64>, String)> {
+    split_with_overlap(
+        text,
+        CHUNK_TARGET_CHARS,
+        CHUNK_OVERLAP_CHARS,
+        MAX_CHUNKS_PER_DOC,
+    )
+    .into_iter()
+    .map(|chunk| (None, chunk))
+    .collect()
+}
+
+pub fn chunk_paged_text(pages: &[(i64, String)]) -> Vec<(Option<i64>, String)> {
+    let mut out = Vec::new();
+    for (page_no, page_text) in pages {
+        let remaining = MAX_CHUNKS_PER_DOC.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        for chunk in split_with_overlap(
+            page_text,
+            CHUNK_TARGET_CHARS,
+            CHUNK_OVERLAP_CHARS,
+            remaining,
+        ) {
+            out.push((Some(*page_no), chunk));
+        }
     }
     out
 }
@@ -159,16 +252,62 @@ impl EmbeddingProvider for FastEmbedProvider {
                 "cannot embed an empty document".into(),
             ));
         }
-        let inputs = chunks(text);
+        let input: String = text.chars().take(CHUNK_TARGET_CHARS).collect();
         let vectors = self.text.with_mut(
             || self.init_text_model(),
             |model| {
                 model
-                    .embed(inputs, None)
+                    .embed(vec![input], Some(1))
                     .map_err(|e| DsearchError::ExternalTool(e.to_string()))
             },
         )?;
         normalise_mean(vectors)
+    }
+
+    fn embed_document_chunks(
+        &self,
+        chunks: &[(Option<i64>, String)],
+    ) -> Result<Vec<EmbeddedChunk>> {
+        let non_empty: Vec<(Option<i64>, &str)> = chunks
+            .iter()
+            .filter_map(|(page, text)| {
+                let t = text.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some((*page, t))
+                }
+            })
+            .collect();
+        if non_empty.is_empty() {
+            return Err(DsearchError::InvalidInput(
+                "cannot embed an empty document".into(),
+            ));
+        }
+
+        let mut out = Vec::with_capacity(non_empty.len());
+        let mut chunk_index = 0i64;
+        for batch in non_empty.chunks(EMBED_BATCH_SIZE) {
+            let inputs: Vec<String> = batch.iter().map(|(_, t)| (*t).to_string()).collect();
+            let vectors = self.text.with_mut(
+                || self.init_text_model(),
+                |model| {
+                    model
+                        .embed(inputs, Some(EMBED_BATCH_SIZE))
+                        .map_err(|e| DsearchError::ExternalTool(e.to_string()))
+                },
+            )?;
+            for ((page_no, text), vector) in batch.iter().zip(vectors) {
+                out.push(EmbeddedChunk {
+                    chunk_index,
+                    page_no: *page_no,
+                    snippet: text.chars().take(240).collect(),
+                    vector: normalise_one(vector)?,
+                });
+                chunk_index += 1;
+            }
+        }
+        Ok(out)
     }
 
     fn embed_clip_text(&self, text: &str) -> Result<Vec<f32>> {
@@ -261,14 +400,26 @@ mod tests {
     }
 
     #[test]
-    fn document_chunks_are_bounded() {
+    fn document_chunks_are_bounded_and_preserve_tail() {
         let text = "engineering ".repeat(4_000);
-        let parts = chunks(&text);
-        assert!(parts.len() <= MAX_DOCUMENT_CHUNKS);
-        assert!(parts.last().unwrap().ends_with("engineering "));
+        let parts = chunk_plain_text(&text);
+        assert!(parts.len() > 8);
+        assert!(parts.len() <= MAX_CHUNKS_PER_DOC);
+        assert!(parts.last().unwrap().1.ends_with("engineering"));
         assert!(parts
             .iter()
-            .all(|part| part.chars().count() <= DOCUMENT_CHUNK_CHARS));
+            .all(|(page, part)| page.is_none() && part.chars().count() <= CHUNK_TARGET_CHARS));
+    }
+
+    #[test]
+    fn paged_chunks_preserve_page_numbers() {
+        let pages = vec![
+            (1, "Intro paragraph about kinematics.".to_string()),
+            (2, "thermodynamics ".repeat(120)),
+        ];
+        let parts = chunk_paged_text(&pages);
+        assert_eq!(parts[0].0, Some(1));
+        assert!(parts.iter().filter(|(p, _)| *p == Some(2)).count() >= 2);
     }
 
     #[test]

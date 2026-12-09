@@ -1,5 +1,4 @@
 use crate::adapters::ml::embeddings::{FastEmbedProvider, CLIP_MODEL_ID, TEXT_MODEL_ID};
-use crate::adapters::sqlite::knowledge::KnowledgeStore;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
 use crate::config::AppConfig;
 use crate::domain::document::SearchHit;
@@ -188,17 +187,19 @@ impl<'a> QueryService<'a> {
                 Err(error) => eprintln!("dsearch: text embeddings unavailable: {error}"),
             }
 
-            match self.embeddings.embed_clip_text(text) {
-                Ok(vector) => match self.repo.semantic_search(
-                    &vector,
-                    CLIP_MODEL_ID,
-                    "clip",
-                    fetch_limit.saturating_mul(5).max(50),
-                ) {
-                    Ok(hits) => channels.push(hits),
-                    Err(error) => eprintln!("dsearch: cross-modal search unavailable: {error}"),
-                },
-                Err(error) => eprintln!("dsearch: CLIP text encoder unavailable: {error}"),
+            if parsed.allows_images() {
+                match self.embeddings.embed_clip_text(text) {
+                    Ok(vector) => match self.repo.semantic_search(
+                        &vector,
+                        CLIP_MODEL_ID,
+                        "clip",
+                        fetch_limit.saturating_mul(5).max(50),
+                    ) {
+                        Ok(hits) => channels.push(hits),
+                        Err(error) => eprintln!("dsearch: cross-modal search unavailable: {error}"),
+                    },
+                    Err(error) => eprintln!("dsearch: CLIP text encoder unavailable: {error}"),
+                }
             }
 
             reciprocal_rank_fusion(channels, fetch_limit)
@@ -212,14 +213,15 @@ impl<'a> QueryService<'a> {
     }
 }
 
-/// Shared unified search across files and saved knowledge (web pages and
-/// conversations), applying inline filters consistently across CLI commands.
+/// Shared search across local indexed files, documents, handwritten notes, and images,
+/// applying inline filters consistently across CLI commands.
 pub fn unified_search(
     cfg: &AppConfig,
     raw_query: &str,
     limit: usize,
     semantic: bool,
     include_explain: bool,
+    render_previews: bool,
 ) -> Result<Vec<UnifiedSearchHit>> {
     let parsed = ParsedQuery::parse(raw_query);
     let limit = limit.clamp(1, 100);
@@ -229,55 +231,6 @@ pub fn unified_search(
         return Ok(results);
     }
 
-    // 1. Saved knowledge (web pages, conversations).
-    if parsed.wants_knowledge() && (!parsed.text.trim().is_empty() || parsed.has_filters()) {
-        if let Ok(knowledge) = KnowledgeStore::open(&cfg.db_path) {
-            let fetch = if parsed.has_filters() {
-                limit.saturating_mul(4).min(100)
-            } else {
-                limit
-            };
-            let saved_res = if parsed.text.trim().is_empty() {
-                knowledge.list_recent_knowledge(fetch)
-            } else {
-                knowledge.search_saved_knowledge(&parsed.text, fetch)
-            };
-            if let Ok(saved) = saved_res {
-                for (rank, hit) in saved.into_iter().enumerate() {
-                    if !parsed.matches_knowledge(&hit.kind, hit.url.as_deref(), hit.updated_at) {
-                        continue;
-                    }
-                    let score = round2(500.0 / (1.0 + rank as f64 * 0.25));
-                    results.push(UnifiedSearchHit {
-                        kind: hit.kind.clone(),
-                        id: hit.id.clone(),
-                        title: hit.title,
-                        path: hit.url.clone().unwrap_or_else(|| hit.id.clone()),
-                        source: hit.kind.clone(),
-                        snippet: hit.snippet,
-                        score,
-                        url: hit.url,
-                        page: None,
-                        line: None,
-                        updated_at: Some(hit.updated_at),
-                        size: None,
-                        is_dir: false,
-                        preview: String::new(),
-                        explain: include_explain.then(|| ScoreBreakdown {
-                            bm25_points: score,
-                            final_score: score,
-                            coverage: 1.0,
-                            coverage_multiplier: 1.0,
-                            channels: vec![format!("knowledge:{}", hit.kind)],
-                            ..ScoreBreakdown::default()
-                        }),
-                    });
-                }
-            }
-        }
-    }
-
-    // 3. Local indexed files (sparse TF-IDF + FTS5 BM25 + optional dense vectors).
     if parsed.wants_files() {
         let repo = SqliteIndexRepository::open(&cfg.db_path)?;
         let embeddings = FastEmbedProvider::with_idle_timeout(
@@ -287,21 +240,25 @@ pub fn unified_search(
         );
         let service = QueryService::new(&repo, &embeddings);
         let mut files = service.search_parsed(&parsed, limit, "all", semantic)?;
-        let note_bin = cfg.settings.indexing.notes.binary.as_str();
-        for hit in &mut files {
-            if hit.preview.is_empty() && !hit.is_dir {
-                let p = std::path::Path::new(&hit.path);
-                if hit.page.is_some()
-                    || crate::adapters::fs::text_extract::is_note_document_path(p)
-                    || crate::adapters::fs::text_extract::is_office_document_path(p)
-                {
-                    if let Some(preview) = crate::adapters::fs::text_extract::render_document_preview(
-                        p,
-                        hit.page,
-                        &cfg.state_dir,
-                        note_bin,
-                    ) {
-                        hit.preview = preview;
+        if render_previews {
+            let note_bin = cfg.settings.indexing.notes.binary.as_str();
+            for hit in &mut files {
+                if hit.preview.is_empty() && !hit.is_dir {
+                    let p = std::path::Path::new(&hit.path);
+                    if hit.page.is_some()
+                        || crate::adapters::fs::text_extract::is_note_document_path(p)
+                        || crate::adapters::fs::text_extract::is_office_document_path(p)
+                    {
+                        if let Some(preview) =
+                            crate::adapters::fs::text_extract::render_document_preview(
+                                p,
+                                hit.page,
+                                &cfg.state_dir,
+                                note_bin,
+                            )
+                        {
+                            hit.preview = preview;
+                        }
                     }
                 }
             }
@@ -342,18 +299,35 @@ fn reciprocal_rank_fusion(channels: Vec<Vec<SearchHit>>, limit: usize) -> Vec<Se
     let mut fused: HashMap<String, (SearchHit, f64)> = HashMap::new();
     for channel in channels {
         for (rank, hit) in channel.into_iter().enumerate() {
-            let contribution = 1.0 / (K + rank as f64 + 1.0);
+            let mut contribution = 1.0 / (K + rank as f64 + 1.0);
+            if hit.phrase {
+                // Exact phrase match is a very strong relevance signal.
+                contribution += 0.025;
+            }
+            let incoming_dense = hit
+                .explain
+                .as_ref()
+                .map(|e| e.dense_vector_sim)
+                .unwrap_or(0.0);
+            if incoming_dense >= 0.65 {
+                contribution += (incoming_dense - 0.60) * 0.04;
+            }
+
             let entry = fused
                 .entry(hit.path.clone())
                 .or_insert_with(|| (hit.clone(), 0.0));
             entry.1 += contribution;
-            if entry.0.snippet.is_empty() && !hit.snippet.is_empty() {
+
+            let prefer_semantic_passage = incoming_dense >= 0.60
+                && !entry.0.phrase
+                && (entry.0.coverage < 0.70 || entry.0.snippet.is_empty());
+            if (entry.0.snippet.is_empty() || prefer_semantic_passage) && !hit.snippet.is_empty() {
                 entry.0.snippet = hit.snippet;
             }
             if entry.0.preview.is_empty() && !hit.preview.is_empty() {
                 entry.0.preview = hit.preview;
             }
-            if entry.0.page.is_none() && hit.page.is_some() {
+            if (entry.0.page.is_none() || prefer_semantic_passage) && hit.page.is_some() {
                 entry.0.page = hit.page;
             }
             if entry.0.line.is_none() && hit.line.is_some() {

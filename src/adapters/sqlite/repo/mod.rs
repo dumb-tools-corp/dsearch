@@ -2,7 +2,7 @@ mod indexing;
 mod schema;
 mod search;
 
-use crate::domain::document::{CachedImage, FileEntry, IndexStats, SearchHit};
+use crate::domain::document::{CachedImage, EmbeddedChunk, FileEntry, IndexStats, SearchHit};
 use crate::error::Result;
 use crate::ports::repository::IndexRepository;
 use rusqlite::Connection;
@@ -24,11 +24,6 @@ impl SqliteIndexRepository {
         };
         let conn = repo.connect()?;
         schema::init_schema(&conn)?;
-        super::knowledge::ensure_schema(&conn)?;
-        conn.execute_batch(&format!(
-            "PRAGMA user_version = {};",
-            schema::SCHEMA_VERSION
-        ))?;
         Ok(repo)
     }
 
@@ -36,8 +31,7 @@ impl SqliteIndexRepository {
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+            "PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-2000;
              PRAGMA temp_store=FILE;",
         )?;
@@ -72,6 +66,21 @@ impl IndexRepository for SqliteIndexRepository {
         hash: &str,
     ) -> Result<()> {
         self.upsert_embedding_impl(path, model_id, modality, vector, hash)
+    }
+
+    fn replace_text_embeddings(
+        &self,
+        path: &str,
+        model_id: &str,
+        modality: &str,
+        chunks: &[EmbeddedChunk],
+        hash: &str,
+    ) -> Result<()> {
+        self.replace_text_embeddings_impl(path, model_id, modality, chunks, hash)
+    }
+
+    fn load_pdf_pages_text(&self, path: &str) -> Result<Vec<(i64, String)>> {
+        self.load_pdf_pages_text_impl(path)
     }
 
     fn load_embedding_batch(

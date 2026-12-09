@@ -23,6 +23,14 @@ pub struct CachedImage {
     pub caption_text: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct EmbeddedChunk {
+    pub chunk_index: i64,
+    pub page_no: Option<i64>,
+    pub snippet: String,
+    pub vector: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub path: String,

@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
 
-const MAX_EXTRACT_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_TEXT_CHARS: usize = 160_000;
+const MAX_EXTRACT_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_TEXT_CHARS: usize = 1_000_000;
 const MAX_ARCHIVE_XML_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024;
@@ -209,30 +209,23 @@ impl ResilientZip {
         let mut reader = BufReader::new(file);
         let mut entries = Vec::new();
         let mut total_bytes = 0u64;
-        loop {
-            match zip::read::read_zipfile_from_stream(&mut reader) {
-                Ok(Some(entry)) => {
-                    let name = entry.name().to_string();
-                    if entry.is_dir() || !filter(&name) {
-                        // Drain remaining bytes of skipped entry so stream advances cleanly.
-                        let mut sink = std::io::sink();
-                        let _ = std::io::copy(&mut entry.take(MAX_ARCHIVE_XML_BYTES), &mut sink);
-                        continue;
-                    }
-                    let remaining = max_total_bytes.saturating_sub(total_bytes);
-                    let cap = remaining.min(MAX_ARCHIVE_XML_BYTES);
-                    if cap == 0 {
-                        break;
-                    }
-                    let mut buf = Vec::new();
-                    if entry.take(cap + 1).read_to_end(&mut buf).is_ok()
-                        && (buf.len() as u64) <= cap
-                    {
-                        total_bytes = total_bytes.saturating_add(buf.len() as u64);
-                        entries.push((name, buf));
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(entry)) = zip::read::read_zipfile_from_stream(&mut reader) {
+            let name = entry.name().to_string();
+            if entry.is_dir() || !filter(&name) {
+                // Drain remaining bytes of skipped entry so stream advances cleanly.
+                let mut sink = std::io::sink();
+                let _ = std::io::copy(&mut entry.take(MAX_ARCHIVE_XML_BYTES), &mut sink);
+                continue;
+            }
+            let remaining = max_total_bytes.saturating_sub(total_bytes);
+            let cap = remaining.min(MAX_ARCHIVE_XML_BYTES);
+            if cap == 0 {
+                break;
+            }
+            let mut buf = Vec::new();
+            if entry.take(cap + 1).read_to_end(&mut buf).is_ok() && (buf.len() as u64) <= cap {
+                total_bytes = total_bytes.saturating_add(buf.len() as u64);
+                entries.push((name, buf));
             }
         }
         if entries.is_empty() {
@@ -476,27 +469,24 @@ fn append_structured_xml_text(xml_bytes: &[u8], is_xhtml: bool, out: &mut String
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let local = local_xml_name(name.as_ref());
-                if skip_depth > 0 {
-                    skip_depth += 1;
-                } else if is_xhtml
-                    && (local.eq_ignore_ascii_case(b"script")
-                        || local.eq_ignore_ascii_case(b"style")
-                        || local.eq_ignore_ascii_case(b"head"))
-                {
-                    skip_depth += 1;
-                } else if !is_xhtml
-                    && matches!(
-                        local,
-                        b"instrText"
-                            | b"delText"
-                            | b"fldChar"
-                            | b"binary-data"
-                            | b"automatic-styles"
-                            | b"font-face-decls"
-                            | b"styles"
-                            | b"master-styles"
-                    )
-                {
+                let should_skip = skip_depth > 0
+                    || (is_xhtml
+                        && (local.eq_ignore_ascii_case(b"script")
+                            || local.eq_ignore_ascii_case(b"style")
+                            || local.eq_ignore_ascii_case(b"head")))
+                    || (!is_xhtml
+                        && matches!(
+                            local,
+                            b"instrText"
+                                | b"delText"
+                                | b"fldChar"
+                                | b"binary-data"
+                                | b"automatic-styles"
+                                | b"font-face-decls"
+                                | b"styles"
+                                | b"master-styles"
+                        ));
+                if should_skip {
                     skip_depth += 1;
                 } else if matches!(
                     local,
@@ -1123,7 +1113,7 @@ pub fn extract_pdf_pages(
     if page_count == 0 {
         return Vec::new();
     }
-    let page_limit = max_pages.clamp(1, 500) as u32;
+    let page_limit = max_pages.clamp(1, 5_000) as u32;
     let pages_to_index = page_count.min(page_limit);
     let text_out = Command::new("pdftotext")
         .args(["-q", "-enc", "UTF-8", "-layout", "-f", "1", "-l"])
@@ -1183,7 +1173,7 @@ pub fn extract_note_pages_with_bin(
         return Vec::new();
     }
 
-    let page_limit = max_pages.clamp(1, 500) as u32;
+    let page_limit = max_pages.clamp(1, 2_000) as u32;
     let pages_to_index = page_count.min(page_limit);
 
     let extracted = note_command(binary)
