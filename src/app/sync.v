@@ -105,12 +105,31 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 	mut pending_images := 0
 	ml_guard := s.heavy_ml_guard()
 	allow_heavy_ml := !ml_guard.paused
+	mut last_hb_ms := time.now().unix_milli()
 
 	for entry in entries {
+		if !daemon_is_running() {
+			break
+		}
+		now_hb := time.now().unix_milli()
+		if now_hb - last_hb_ms >= 5_000 {
+			g := s.heavy_ml_guard()
+			touch_daemon_heartbeat(s.cfg.daemon_state_path, g.paused, g.reason)
+			last_hb_ms = now_hb
+		}
 		p_str := entry.path
 		mut metadata_changed := true
 		if prev := existing[p_str] {
-			metadata_changed = prev.mtime != entry.mtime || prev.size != entry.size
+			if prev.mtime == entry.mtime && prev.size == entry.size {
+				metadata_changed = false
+			} else if prev.size == entry.size && prev.mtime % 1_000_000_000 == 0
+				&& prev.mtime / 1_000_000_000 == entry.mtime / 1_000_000_000 {
+				// Heal legacy whole-second truncated mtimes without triggering re-indexing.
+				s.repo.touch_file_mtime(p_str, entry.mtime) or {}
+				metadata_changed = false
+			} else {
+				metadata_changed = true
+			}
 		}
 		is_img := !entry.is_dir && s.extractor.is_indexable_image(p_str, entry.size)
 		is_pdf := !entry.is_dir && domain.file_ext_lower(p_str) == 'pdf'
@@ -233,6 +252,16 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 					mut indexed := []fs.ExtractedPage{cap: pages.len}
 					mut extraction_failed := false
 					for pg in pages {
+						if !daemon_is_running() {
+							extraction_failed = true
+							break
+						}
+						now_pg := time.now().unix_milli()
+						if now_pg - last_hb_ms >= 5_000 {
+							g := s.heavy_ml_guard()
+							touch_daemon_heartbeat(s.cfg.daemon_state_path, g.paused, g.reason)
+							last_hb_ms = now_pg
+						}
 						mut page_text := pg.body
 						mut cached_preview := pg.preview
 						ocr_enabled := if is_note {
@@ -349,6 +378,10 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 						eprintln('dsearch: document embedding failed for ${p_str}: ${err}')
 					}
 				}
+				if has_paged {
+					s.ml.force_unload_ocr()
+					trim_process_heap()
+				}
 			}
 			updated++
 		}
@@ -362,6 +395,7 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 
 	write_compat_files(s.cfg.cache_txt, s.cfg.rev_file, entries)!
 	s.unload_idle_models()
+	trim_process_heap()
 
 	return domain.SyncSummary{
 		total: entries.len

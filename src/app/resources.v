@@ -48,7 +48,17 @@ pub fn apply_background_priority(nice_level int, ionice_idle bool) {
 }
 
 pub fn trim_process_heap() {
+	gc_collect()
 	C.malloc_trim(0)
+}
+
+pub fn touch_daemon_heartbeat(state_path string, paused bool, reason string) {
+	if mut st := read_daemon_state(state_path) {
+		st.last_heartbeat = unix_now()
+		st.paused = paused
+		st.pause_reason = reason
+		write_daemon_state(state_path, &st)
+	}
 }
 
 pub fn is_pid_alive(pid int) bool {

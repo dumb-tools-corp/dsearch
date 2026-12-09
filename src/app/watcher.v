@@ -49,8 +49,11 @@ pub fn (mut w WatcherService) serve_forever() ! {
 		})
 	}
 	write_state(models_unloaded_total)
+	w.repo.recover_interrupted_jobs() or {}
 
 	w.sync_service.sync_fast(w.spawn_images)!
+	models_unloaded_total += u64(w.sync_service.unload_idle_models())
+	write_state(models_unloaded_total)
 	trim_process_heap()
 
 	mut last_reconcile_ms := time.now().unix_milli()

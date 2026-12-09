@@ -4,6 +4,18 @@ import os
 import domain
 
 #include <sys/stat.h>
+#include "@VMODROOT/src/fs/stat_ns.h"
+
+struct C.DsearchStatNs {
+	mtime_ns   i64
+	size       u64
+	dev        u64
+	ino        u64
+	is_dir     int
+	is_symlink int
+}
+
+fn C.dsearch_lstat_ns(path &char, out &C.DsearchStatNs) int
 
 pub struct WalkDirScanner {
 	roots                []string
@@ -35,20 +47,21 @@ fn (s &WalkDirScanner) should_skip_name(name string) bool {
 }
 
 fn stat_entry(path string) ?domain.FileEntry {
-	st := os.lstat(path) or { return none }
-	ftype := st.get_filetype()
-	if ftype == .symbolic_link {
+	mut st := C.DsearchStatNs{}
+	if C.dsearch_lstat_ns(&char(path.str), &st) != 0 {
 		return none
 	}
-	is_dir := ftype == .directory
-	mtime_ns := i64(st.mtime) * 1_000_000_000
+	if st.is_symlink != 0 {
+		return none
+	}
+	is_dir := st.is_dir != 0
 	return domain.FileEntry{
 		path: path
-		mtime: mtime_ns
+		mtime: st.mtime_ns
 		size: if is_dir { u64(0) } else { st.size }
 		is_dir: is_dir
 		dev: st.dev
-		ino: st.inode
+		ino: st.ino
 	}
 }
 

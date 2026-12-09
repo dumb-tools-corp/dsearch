@@ -395,7 +395,7 @@ struct DsearchMlCtx {
             api->ReleaseStatus(st);
             return false;
         }
-        st = api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem_info);
+        st = api->CreateCpuMemoryInfo(OrtDeviceAllocator, OrtMemTypeDefault, &mem_info);
         if (st) {
             err = api->GetErrorMessage(st);
             api->ReleaseStatus(st);
@@ -425,6 +425,8 @@ struct DsearchMlCtx {
         }
         api->SetIntraOpNumThreads(opts, threads);
         api->SetInterOpNumThreads(opts, 1);
+        if (OrtStatus* s1 = api->DisableCpuMemArena(opts)) api->ReleaseStatus(s1);
+        if (OrtStatus* s2 = api->DisableMemPattern(opts)) api->ReleaseStatus(s2);
 
         OrtSession* sess = nullptr;
         st = api->CreateSession(env, onnx_path.c_str(), opts, &sess);

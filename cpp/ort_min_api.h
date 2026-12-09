@@ -78,9 +78,9 @@ typedef struct OrtApi {
     void* f14_EnableProfiling;
     void* f15_DisableProfiling;
     void* f16_EnableMemPattern;
-    void* f17_DisableMemPattern;
+    OrtStatusPtr (*DisableMemPattern)(OrtSessionOptions* options);                             // 17
     void* f18_EnableCpuMemArena;
-    void* f19_DisableCpuMemArena;
+    OrtStatusPtr (*DisableCpuMemArena)(OrtSessionOptions* options);                            // 19
     void* f20_SetSessionLogId;
     void* f21_SetSessionLogVerbosityLevel;
     void* f22_SetSessionLogSeverityLevel;

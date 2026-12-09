@@ -127,6 +127,11 @@ fn test_image_header_png_dimensions() {
 	dims := fs.get_image_dimensions(png_path) or { panic('failed to read PNG dims') }
 	assert dims.width == 640
 	assert dims.height == 480
+
+	scanner := fs.new_scanner([dir], [], [], false)
+	scanned := scanner.scan(4, 100)
+	assert scanned.len == 1
+	assert scanned[0].mtime > 1_000_000_000_000_000_000
 }
 
 fn test_pure_v_docx_zip_xml_extraction() {

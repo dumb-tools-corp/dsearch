@@ -509,6 +509,43 @@ pub fn (r &SqliteIndexRepository) fail_model_job(path string, task string) ! {
 	st.exec(&conn)!
 }
 
+pub fn (r &SqliteIndexRepository) touch_file_mtime(path string, mtime i64) ! {
+	mut conn := r.connect()!
+	defer {
+		conn.close()
+	}
+	mut st := conn.prepare('UPDATE files SET mtime = ?1 WHERE path = ?2')!
+	st.bind_i64(1, mtime)
+	st.bind_text(2, path)
+	st.exec(&conn)!
+	st.finalize()
+
+	mut st2 := conn.prepare('UPDATE image_cache SET mtime = ?1 WHERE path = ?2')!
+	st2.bind_i64(1, mtime)
+	st2.bind_text(2, path)
+	st2.exec(&conn)!
+	st2.finalize()
+
+	mut st3 := conn.prepare('UPDATE content_hashes SET mtime = ?1 WHERE path = ?2')!
+	st3.bind_i64(1, mtime)
+	st3.bind_text(2, path)
+	st3.exec(&conn)!
+	st3.finalize()
+}
+
+pub fn (r &SqliteIndexRepository) recover_interrupted_jobs() !int {
+	mut conn := r.connect()!
+	defer {
+		conn.close()
+	}
+	mut st := conn.prepare("UPDATE model_jobs SET status = 'queued', updated_at = unixepoch() WHERE status = 'processing'")!
+	defer {
+		st.finalize()
+	}
+	st.exec(&conn)!
+	return conn.changes()
+}
+
 pub fn (r &SqliteIndexRepository) model_job_pending(path string, task string) !bool {
 	mut conn := r.connect()!
 	defer {
@@ -679,22 +716,6 @@ pub fn (r &SqliteIndexRepository) rebuild_sparse_index_if_needed(force bool) ! {
 		return
 	}
 
-	mut has_body_map := map[string]bool{}
-	mut st_m := conn.prepare('SELECT path, has_body FROM doc_meta')!
-	for st_m.step() == sqlite_row {
-		has_body_map[st_m.col_text(0)] = st_m.col_i64(1) != 0
-	}
-	st_m.finalize()
-
-	mut idf_map := map[string]f64{}
-	mut st_df := conn.prepare('SELECT term, COUNT(*) FROM doc_terms GROUP BY term')!
-	for st_df.step() == sqlite_row {
-		term := st_df.col_text(0)
-		df := st_df.col_int(1)
-		idf_map[term] = domain.compute_idf(total_docs, df)
-	}
-	st_df.finalize()
-
 	conn.exec_batch('BEGIN;')!
 	mut ok := false
 	defer {
@@ -704,53 +725,31 @@ pub fn (r &SqliteIndexRepository) rebuild_sparse_index_if_needed(force bool) ! {
 	}
 	conn.exec_batch('DELETE FROM idf_stats; DELETE FROM term_postings;')!
 
-	mut ins_idf := conn.prepare('INSERT INTO idf_stats (term, idf) VALUES (?1, ?2)')!
-	for term, idf in idf_map {
-		ins_idf.reset()
-		ins_idf.bind_text(1, term)
-		ins_idf.bind_f64(2, idf)
-		ins_idf.exec(&conn)!
-	}
+	mut ins_idf := conn.prepare('INSERT INTO idf_stats (term, idf)
+		SELECT term, ROUND(1.0 + ln((CAST(?1 AS REAL) + 1.0) / (COUNT(*) + 1.0)), 4)
+		FROM doc_terms
+		GROUP BY term')!
+	ins_idf.bind_int(1, total_docs)
+	ins_idf.exec(&conn)!
 	ins_idf.finalize()
 
-	mut sel := conn.prepare('SELECT path, term, tf_w FROM doc_terms ORDER BY path')!
-	mut ins_p := conn.prepare('INSERT INTO term_postings (term, path, weight) VALUES (?1, ?2, ?3)')!
-	mut cur_path := ''
-	mut cur_items := []domain.TermWeight{}
-	for sel.step() == sqlite_row {
-		p := sel.col_text(0)
-		t := sel.col_text(1)
-		tf_w := sel.col_f64(2)
-		if cur_path.len > 0 && cur_path != p {
-			hb := has_body_map[cur_path]
-			for item in domain.normalize_doc_weights(cur_items, hb) {
-				ins_p.reset()
-				ins_p.bind_text(1, item.term)
-				ins_p.bind_text(2, cur_path)
-				ins_p.bind_f64(3, item.weight)
-				ins_p.exec(&conn)!
-			}
-			cur_items.clear()
-		}
-		cur_path = p
-		idf := idf_map[t] or { 1.0 }
-		cur_items << domain.TermWeight{
-			term: t
-			weight: tf_w * idf
-		}
-	}
-	if cur_path.len > 0 && cur_items.len > 0 {
-		hb := has_body_map[cur_path]
-		for item in domain.normalize_doc_weights(cur_items, hb) {
-			ins_p.reset()
-			ins_p.bind_text(1, item.term)
-			ins_p.bind_text(2, cur_path)
-			ins_p.bind_f64(3, item.weight)
-			ins_p.exec(&conn)!
-		}
-	}
-	sel.finalize()
-	ins_p.finalize()
+	conn.exec_batch('WITH weighted AS (
+			SELECT dt.path, dt.term, dt.tf_w * i.idf AS w
+			FROM doc_terms dt
+			JOIN idf_stats i ON i.term = dt.term
+		),
+		norms AS (
+			SELECT w.path,
+				MAX(sqrt(SUM(w.w * w.w)), CASE WHEN COALESCE(dm.has_body, 0) != 0 THEN 2.5 ELSE 7.0 END) AS norm
+			FROM weighted w
+			LEFT JOIN doc_meta dm ON dm.path = w.path
+			GROUP BY w.path
+		)
+		INSERT INTO term_postings (term, path, weight)
+		SELECT w.term, w.path, ROUND(w.w / n.norm, 5)
+		FROM weighted w
+		JOIN norms n ON n.path = w.path;')!
+
 	conn.exec_batch('COMMIT;')!
 	ok = true
 }
