@@ -4,6 +4,11 @@ import domain
 import fs
 
 #flag -I@VMODROOT/cpp
+#flag @VMODROOT/cpp/libdsearch_ml.a
+#flag -lstdc++
+#flag -ldl
+#flag -lpthread
+#flag -lm
 #include "ml_ffi.h"
 
 pub const text_model_id = 'all-minilm-l6-v2-q'

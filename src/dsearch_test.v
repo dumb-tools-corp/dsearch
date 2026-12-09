@@ -262,3 +262,179 @@ fn test_sqlite_v11_maxsim_deep_pdf_phrase_and_trigram() {
 	assert fused.len == 2
 	assert fused[0].path == pdf_path
 }
+
+fn test_sqlite_orm_repository_operations() {
+	dir := make_temp_dir('orm_ops')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	db_path := os.join_path(dir, 'index.db')
+	repo := store.open_repo(db_path) or { panic(err) }
+
+	// Verify schema version, WAL mode, and quick_check via db.sqlite.
+	mut db := store.open_db(db_path) or { panic(err) }
+	assert db.q_int('PRAGMA user_version;') or { 0 } == store.schema_version
+	assert db.q_string('PRAGMA quick_check;') or { '' } == 'ok'
+	db.close() or {}
+
+	// Upsert documents with inode metadata and verify lookups.
+	doc_a := '/tmp/docs/alpha.txt'
+	doc_b := '/tmp/docs/sub/beta.txt'
+	img_a := '/tmp/docs/photo.png'
+	entry_a := domain.FileEntry{
+		path: doc_a
+		is_dir: false
+		mtime: 1000
+		size: 120
+		dev: 7
+		ino: 42
+	}
+	entry_b := domain.FileEntry{
+		path: doc_b
+		is_dir: false
+		mtime: 2000
+		size: 240
+		dev: 7
+		ino: 43
+	}
+	entry_img := domain.FileEntry{
+		path: img_a
+		is_dir: false
+		mtime: 3000
+		size: 4096
+		dev: 7
+		ino: 44
+	}
+	repo.upsert_document(&entry_a, 'alpha', 'quantum mechanics lecture notes', true, domain.extract_doc_terms(doc_a,
+		'alpha', 'quantum mechanics lecture notes')) or { panic(err) }
+	repo.upsert_document(&entry_b, 'beta', 'linear algebra eigenvalues', true, domain.extract_doc_terms(doc_b,
+		'beta', 'linear algebra eigenvalues')) or { panic(err) }
+	repo.upsert_document(&entry_img, 'photo', 'sunset over lake', true, domain.extract_doc_terms(img_a,
+		'photo', 'sunset over lake')) or { panic(err) }
+	repo.rebuild_sparse_index_if_needed(true) or { panic(err) }
+
+	assert repo.find_by_inode(7, 42) or { panic(err) } == doc_a
+	assert repo.find_by_inode(7, 9999) or { panic(err) } == ''
+
+	recs := repo.load_file_records() or { panic(err) }
+	assert recs.len == 3
+	assert recs[doc_a].mtime == 1000
+	assert recs[doc_a].size == 120
+
+	has_body := repo.load_doc_has_body() or { panic(err) }
+	assert has_body[doc_a]
+	assert has_body[doc_b]
+
+	recent := repo.list_recent_files(2) or { panic(err) }
+	assert recent.len == 2
+	assert recent[0].path == img_a
+	assert recent[1].path == doc_b
+
+	// Content hash upsert & conflict update.
+	repo.upsert_content_hash(doc_a, 'hash_v1', 120, 1000) or { panic(err) }
+	repo.upsert_content_hash(doc_a, 'hash_v2', 125, 1005) or { panic(err) }
+	hashes := repo.load_content_hashes() or { panic(err) }
+	assert hashes[doc_a] == 'hash_v2'
+
+	// Image cache upsert, update, and OCR snippet lookup in semantic_search.
+	img_rec := domain.CachedImage{
+		path: img_a
+		mtime: 3000
+		size: 4096
+		ocr_text: 'Lakefront Boardwalk Sign'
+		caption_text: 'sunset reflection'
+	}
+	repo.upsert_image_cache(&img_rec) or { panic(err) }
+	img_cache := repo.load_image_cache() or { panic(err) }
+	assert img_cache[img_a].ocr_text == 'Lakefront Boardwalk Sign'
+	assert img_cache[img_a].caption_text == 'sunset reflection'
+
+	// Single-vector upsert stored as true SQLite BLOB & retrieved via ORM sql_select hex().
+	clip_vec := [f32(0.0), 0.0, 1.0, 0.0]
+	repo.upsert_embedding(img_a, 'clip-test', 'clip', clip_vec, 'imghash1') or { panic(err) }
+	assert repo.has_embedding(img_a, 'clip-test', 'clip') or { panic(err) }
+	assert !repo.has_embedding(doc_a, 'clip-test', 'clip') or { panic(err) }
+	emb_paths := repo.load_embedded_paths('clip-test', 'clip') or { panic(err) }
+	assert emb_paths[img_a]
+
+	mut db_blob := store.open_db(db_path) or { panic(err) }
+	assert db_blob.q_string("SELECT typeof(vector) FROM embedding_vectors WHERE path = '${img_a}' LIMIT 1") or {
+		''
+	} == 'blob'
+	db_blob.close() or {}
+
+	clip_hits := repo.semantic_search(clip_vec, 'clip-test', 'clip', 5) or { panic(err) }
+	assert clip_hits.len == 1
+	assert clip_hits[0].path == img_a
+	assert clip_hits[0].snippet == 'Lakefront Boardwalk Sign'
+
+	// Batch loading for embeddings.
+	batch := repo.load_embedding_batch('', 2) or { panic(err) }
+	assert batch.len == 2
+	assert batch[0].path == doc_a
+	assert batch[0].hash == 'hash_v2'
+
+	// touch_file_mtime updates files, image_cache, and content_hashes.
+	repo.touch_file_mtime(img_a, 9999) or { panic(err) }
+	assert (repo.load_file_records() or { panic(err) })[img_a].mtime == 9999
+	assert (repo.load_image_cache() or { panic(err) })[img_a].mtime == 9999
+
+	// Model job queue lifecycle.
+	repo.enqueue_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	assert repo.model_job_pending(doc_a, 'pdf_ocr') or { panic(err) }
+	assert repo.claim_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	// Simulate crash recovery.
+	recovered := repo.recover_interrupted_jobs() or { panic(err) }
+	assert recovered == 1
+	// Attempt 2 -> fail -> queued; attempt 3 -> fail -> failed.
+	assert repo.claim_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	repo.fail_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	assert repo.model_job_pending(doc_a, 'pdf_ocr') or { panic(err) }
+	assert repo.claim_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	repo.fail_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	assert !(repo.model_job_pending(doc_a, 'pdf_ocr') or { panic(err) })
+	assert !(repo.claim_model_job(doc_a, 'pdf_ocr') or { panic(err) })
+	// Re-enqueue resets attempts and status, then complete.
+	repo.enqueue_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	assert repo.claim_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	repo.complete_model_job(doc_a, 'pdf_ocr') or { panic(err) }
+	assert !(repo.model_job_pending(doc_a, 'pdf_ocr') or { panic(err) })
+
+	// Worker metric insert with serial PK and default timestamp.
+	repo.record_worker_metric('embed_text', 42, 1024 * 1024, 5) or { panic(err) }
+	mut db_m := store.open_db(db_path) or { panic(err) }
+	metrics := sql db_m {
+		select from store.WorkerMetricRow
+	} or { panic(err) }
+	db_m.close() or {}
+	assert metrics.len == 1
+	assert metrics[0].metric_id == 1
+	assert metrics[0].task == 'embed_text'
+	assert metrics[0].duration_ms == 42
+	assert metrics[0].created_at > 0
+
+	// Stats check.
+	st := repo.stats(false) or { panic(err) }
+	assert st.indexed_files == 3
+	assert st.indexed_images == 1
+	assert st.captioned_images == 1
+	assert st.ocr_images == 1
+	assert st.posting_rows > 0
+	assert st.idf_terms > 0
+
+	// Rename single file & directory.
+	doc_a_new := '/tmp/docs/alpha_renamed.txt'
+	assert (repo.rename_path(doc_a, doc_a_new, false) or { panic(err) }) == 1
+	assert (repo.load_file_records() or { panic(err) })[doc_a_new].mtime == -1
+	assert (repo.load_content_hashes() or { panic(err) })[doc_a_new] == 'hash_v2'
+
+	assert (repo.rename_path('/tmp/docs/sub', '/tmp/docs/sub_moved', true) or { panic(err) }) == 1
+	moved_b := '/tmp/docs/sub_moved/beta.txt'
+	all_paths := repo.all_indexed_paths() or { panic(err) }
+	assert all_paths.any(it.path == moved_b)
+
+	// Delete directory & batch remove remaining paths.
+	assert (repo.delete_path('/tmp/docs/sub_moved', true) or { panic(err) }) == 1
+	repo.remove_paths([doc_a_new, img_a]) or { panic(err) }
+	assert (repo.all_indexed_paths() or { panic(err) }).len == 0
+}

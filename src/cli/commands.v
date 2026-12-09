@@ -8,8 +8,10 @@ import app
 import config
 import store
 import domain
+import server
 import fs
 import ml
+import net.http { Request, Response, Server }
 
 const ansi_reset = '\x1b[0m'
 const ansi_bold = '\x1b[1m'
@@ -246,23 +248,30 @@ struct SearchHitJson {
 
 fn to_search_hit_json(h &domain.SearchHit, include_explain bool) SearchHitJson {
 	return SearchHitJson{
-		path: h.path
-		name: h.name
-		source: h.source
-		score: h.score
-		vec: h.vec
-		fts: h.fts
+		path:     h.path
+		name:     h.name
+		source:   h.source
+		score:    h.score
+		vec:      h.vec
+		fts:      h.fts
 		coverage: h.coverage
-		phrase: h.phrase
-		snippet: h.snippet
-		is_dir: h.is_dir
-		page: if h.page > 0 { h.page } else { none }
-		line: if h.line > 0 { h.line } else { none }
-		preview: h.preview
-		mtime: if h.mtime != 0 { h.mtime } else { none }
-		size: if h.size > 0 { h.size } else { none }
-		explain: if include_explain && h.has_explain { h.explain } else { none }
+		phrase:   h.phrase
+		snippet:  h.snippet
+		is_dir:   h.is_dir
+		page:     if h.page > 0 { h.page } else { none }
+		line:     if h.line > 0 { h.line } else { none }
+		preview:  h.preview
+		mtime:    if h.mtime != 0 { h.mtime } else { none }
+		size:     if h.size > 0 { h.size } else { none }
+		explain:  if include_explain && h.has_explain { h.explain } else { none }
 	}
+}
+
+pub fn serve() ! {
+	server.start_server()
+	addr := server.get_server_addr()!
+
+	println('Server Started at: ${addr}')
 }
 
 pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
@@ -292,7 +301,7 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 	}
 	qsvc := app.QueryService{
 		repo: &repo
-		ml: &engine
+		ml:   &engine
 	}
 
 	raw_query := opts.query_parts.join(' ').trim_space()
@@ -355,8 +364,8 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 			scanner := fs.new_scanner(cfg.search_roots, cfg.settings.search.excluded_directories,
 				cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden)
 			extractor := fs.CompositeTextExtractor{
-				images: cfg.settings.indexing.images
-				notes: cfg.settings.indexing.notes
+				images:    cfg.settings.indexing.images
+				notes:     cfg.settings.indexing.notes
 				documents: cfg.settings.indexing.documents
 			}
 			mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed,
@@ -365,11 +374,11 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 				engine.free()
 			}
 			mut sync_svc := app.SyncService{
-				cfg: cfg
-				repo: &repo
-				scanner: &scanner
+				cfg:       cfg
+				repo:      &repo
+				scanner:   &scanner
 				extractor: &extractor
-				ml: &engine
+				ml:        &engine
 			}
 			summary := sync_svc.sync(!no_images)!
 			println(json2.encode(summary, prettify: true))
@@ -385,8 +394,8 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 			scanner := fs.new_scanner(cfg.search_roots, cfg.settings.search.excluded_directories,
 				cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden)
 			extractor := fs.CompositeTextExtractor{
-				images: cfg.settings.indexing.images
-				notes: cfg.settings.indexing.notes
+				images:    cfg.settings.indexing.images
+				notes:     cfg.settings.indexing.notes
 				documents: cfg.settings.indexing.documents
 			}
 			mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed,
@@ -395,11 +404,11 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 				engine.free()
 			}
 			mut sync_svc := app.SyncService{
-				cfg: cfg
-				repo: &repo
-				scanner: &scanner
+				cfg:       cfg
+				repo:      &repo
+				scanner:   &scanner
 				extractor: &extractor
-				ml: &engine
+				ml:        &engine
 			}
 			processed := sync_svc.sync_images(limit)!
 			println('{"processed":${processed}}')
@@ -413,8 +422,8 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 				}
 			}
 			extractor := fs.CompositeTextExtractor{
-				images: cfg.settings.indexing.images
-				notes: cfg.settings.indexing.notes
+				images:    cfg.settings.indexing.images
+				notes:     cfg.settings.indexing.notes
 				documents: cfg.settings.indexing.documents
 			}
 			mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed,
@@ -439,8 +448,8 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 	scanner := fs.new_scanner(cfg.search_roots, cfg.settings.search.excluded_directories,
 		cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden)
 	extractor := fs.CompositeTextExtractor{
-		images: cfg.settings.indexing.images
-		notes: cfg.settings.indexing.notes
+		images:    cfg.settings.indexing.images
+		notes:     cfg.settings.indexing.notes
 		documents: cfg.settings.indexing.documents
 	}
 	mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed, cfg.settings.models.ocr_handwriting,
@@ -449,11 +458,11 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 		engine.free()
 	}
 	mut sync_svc := app.SyncService{
-		cfg: cfg
-		repo: &repo
-		scanner: &scanner
+		cfg:       cfg
+		repo:      &repo
+		scanner:   &scanner
 		extractor: &extractor
-		ml: &engine
+		ml:        &engine
 	}
 	mut watcher := fs.new_inotify_watcher(cfg.search_roots, cfg.settings.search.excluded_directories,
 		cfg.settings.search.include_hidden, cfg.settings.search.scan_max_depth)!
@@ -462,10 +471,10 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 	}
 
 	mut wsvc := app.WatcherService{
-		cfg: cfg
-		repo: &repo
+		cfg:          cfg
+		repo:         &repo
 		sync_service: &sync_svc
-		watcher: &watcher
+		watcher:      &watcher
 		spawn_images: !no_images
 	}
 	wsvc.serve_forever()!
@@ -601,65 +610,87 @@ pub fn run_status(cfg &config.AppConfig, args []string) ! {
 
 	if os.is_file(cfg.db_path) {
 		db_bytes = u64(os.file_size(cfg.db_path))
-		mut conn := store.open_conn(cfg.db_path)!
+		mut db := store.open_db(cfg.db_path)!
 		defer {
-			conn.close()
+			db.close() or {}
 		}
-		indexed_files = int(conn.query_i64('SELECT COUNT(*) FROM files') or { 0 })
-		pdf_pages = int(conn.query_i64('SELECT COUNT(*) FROM pdf_pages') or { 0 })
-		embeddings = int(conn.query_i64('SELECT COUNT(DISTINCT path) FROM embedding_vectors') or { 0 })
-		embed_chunks = int(conn.query_i64('SELECT COUNT(*) FROM embedding_vectors') or { 0 })
-		embed_pending = int(conn.query_i64("SELECT COUNT(*) FROM doc_meta dm
+		indexed_files = sql db {
+			select count from store.FileRow
+		} or { 0 }
+		pdf_pages = sql db {
+			select count from store.PdfPageRow
+		} or { 0 }
+		embeddings = db.q_int('SELECT COUNT(DISTINCT path) FROM embedding_vectors') or { 0 }
+		embed_chunks = sql db {
+			select count from store.EmbeddingVectorRow
+		} or { 0 }
+		embed_pending = db.q_int("SELECT COUNT(*) FROM doc_meta dm
 			LEFT JOIN (SELECT DISTINCT path FROM embedding_vectors WHERE model_id = '${ml.text_model_id}' AND modality = 'text') ev
 			ON ev.path = dm.path
-			WHERE dm.has_body = 1 AND ev.path IS NULL") or { 0 })
-		images = int(conn.query_i64('SELECT COUNT(*) FROM image_cache') or { 0 })
-		queued_jobs = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE status IN ('queued','processing')") or { 0 })
-		failed_jobs = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE status = 'failed'") or { 0 })
-		pdf_queued = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE task = 'pdf_ocr' AND status = 'queued'") or { 0 })
-		pdf_processing = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE task = 'pdf_ocr' AND status = 'processing'") or { 0 })
-		ocr_queued = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE task = 'image_ocr' AND status = 'queued'") or { 0 })
-		ocr_processing = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE task = 'image_ocr' AND status = 'processing'") or { 0 })
-		ocr_failed = int(conn.query_i64("SELECT COUNT(*) FROM model_jobs WHERE task = 'image_ocr' AND status = 'failed'") or { 0 })
+			WHERE dm.has_body = 1 AND ev.path IS NULL") or { 0 }
+		images = sql db {
+			select count from store.ImageCacheRow
+		} or { 0 }
+		queued_jobs = sql db {
+			select count from store.ModelJobRow where status == 'queued' || status == 'processing'
+		} or { 0 }
+		failed_jobs = sql db {
+			select count from store.ModelJobRow where status == 'failed'
+		} or { 0 }
+		pdf_queued = sql db {
+			select count from store.ModelJobRow where task == 'pdf_ocr' && status == 'queued'
+		} or { 0 }
+		pdf_processing = sql db {
+			select count from store.ModelJobRow where task == 'pdf_ocr' && status == 'processing'
+		} or { 0 }
+		ocr_queued = sql db {
+			select count from store.ModelJobRow where task == 'image_ocr' && status == 'queued'
+		} or { 0 }
+		ocr_processing = sql db {
+			select count from store.ModelJobRow where task == 'image_ocr' && status == 'processing'
+		} or { 0 }
+		ocr_failed = sql db {
+			select count from store.ModelJobRow where task == 'image_ocr' && status == 'failed'
+		} or { 0 }
 	}
 
 	if as_json {
 		rep := StatusReportJson{
-			version: config.app_version
-			daemon: StatusDaemonJson{
-				running: daemon_alive
-				healthy: healthy
-				pid: daemon_pid
-				uptime_seconds: uptime
-				last_heartbeat: last_hb
+			version:   config.app_version
+			daemon:    StatusDaemonJson{
+				running:               daemon_alive
+				healthy:               healthy
+				pid:                   daemon_pid
+				uptime_seconds:        uptime
+				last_heartbeat:        last_hb
 				models_unloaded_total: unloaded_total
 			}
-			pause: StatusPauseJson{
-				paused: guard.paused
-				reason: if guard.reason.len > 0 { guard.reason } else { none }
-				on_battery: guard.on_battery
-				pause_on_battery: cfg.settings.resources.pause_on_battery
-				load_per_core: guard.load_per_core
+			pause:     StatusPauseJson{
+				paused:                guard.paused
+				reason:                if guard.reason.len > 0 { guard.reason } else { none }
+				on_battery:            guard.on_battery
+				pause_on_battery:      cfg.settings.resources.pause_on_battery
+				load_per_core:         guard.load_per_core
 				max_cpu_load_per_core: cfg.settings.resources.max_cpu_load_per_core
 			}
-			queues: StatusQueuesJson{
-				indexed_files: indexed_files
+			queues:    StatusQueuesJson{
+				indexed_files:      indexed_files
 				image_sync_running: is_img_sync_running(cfg.img_lock_path)
-				active_workers: active_workers
-				max_workers: cfg.settings.resources.max_workers
-				embedding_pending: embed_pending
-				pdf_queued: pdf_queued
-				pdf_processing: pdf_processing
-				ocr_queued: ocr_queued
-				ocr_processing: ocr_processing
-				ocr_failed: ocr_failed
+				active_workers:     active_workers
+				max_workers:        cfg.settings.resources.max_workers
+				embedding_pending:  embed_pending
+				pdf_queued:         pdf_queued
+				pdf_processing:     pdf_processing
+				ocr_queued:         ocr_queued
+				ocr_processing:     ocr_processing
+				ocr_failed:         ocr_failed
 			}
 			resources: StatusResourcesJson{
-				embeddings_enabled: cfg.embeddings_enabled
-				inference_threads: cfg.inference_threads
-				max_workers: cfg.settings.resources.max_workers
-				nice_level: cfg.settings.resources.nice_level
-				ionice_idle: cfg.settings.resources.ionice_idle
+				embeddings_enabled:         cfg.embeddings_enabled
+				inference_threads:          cfg.inference_threads
+				max_workers:                cfg.settings.resources.max_workers
+				nice_level:                 cfg.settings.resources.nice_level
+				ionice_idle:                cfg.settings.resources.ionice_idle
 				model_idle_timeout_seconds: cfg.settings.resources.model_idle_timeout_seconds
 			}
 		}
@@ -685,10 +716,14 @@ pub fn run_doctor(cfg &config.AppConfig, args []string) ! {
 
 	// 1. Config & roots
 	cfg_exists := os.is_file(cfg.config_path)
-	println('[config] ${home_short(cfg.config_path)} (${if cfg_exists { "found" } else { "defaults" }})')
+	println('[config] ${home_short(cfg.config_path)} (${if cfg_exists {
+		'found'
+	} else {
+		'defaults'
+	}})')
 	for r in cfg.search_roots {
 		ok := os.is_dir(r)
-		println('  root ${home_short(r)}: ${if ok { "OK" } else { "MISSING" }}')
+		println('  root ${home_short(r)}: ${if ok { 'OK' } else { 'MISSING' }}')
 	}
 
 	// 2. External tools
@@ -715,11 +750,11 @@ pub fn run_doctor(cfg &config.AppConfig, args []string) ! {
 	minilm_dir := os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'text-minilm'))
 	clip_txt_dir := os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-text'))
 	clip_img_dir := os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-image'))
-	println('  PP-OCR printed:      ${if ppocr_det && ppocr_rec { "OK" } else { "missing" }}')
-	println('  PP-OCR handwriting:  ${if hw_rec { "OK" } else { "missing" }}')
-	println('  MiniLM-L6-v2 text:   ${if minilm_dir { "OK" } else { "missing" }}')
-	println('  CLIP ViT-B/32 text:  ${if clip_txt_dir { "OK" } else { "missing" }}')
-	println('  CLIP ViT-B/32 image: ${if clip_img_dir { "OK" } else { "missing" }}')
+	println('  PP-OCR printed:      ${if ppocr_det && ppocr_rec { 'OK' } else { 'missing' }}')
+	println('  PP-OCR handwriting:  ${if hw_rec { 'OK' } else { 'missing' }}')
+	println('  MiniLM-L6-v2 text:   ${if minilm_dir { 'OK' } else { 'missing' }}')
+	println('  CLIP ViT-B/32 text:  ${if clip_txt_dir { 'OK' } else { 'missing' }}')
+	println('  CLIP ViT-B/32 image: ${if clip_img_dir { 'OK' } else { 'missing' }}')
 
 	// 5. Stale lock check
 	if os.is_file(cfg.img_lock_path) && !is_img_sync_running(cfg.img_lock_path) {
@@ -737,15 +772,19 @@ pub fn run_doctor(cfg &config.AppConfig, args []string) ! {
 		println('  not initialized yet (${home_short(cfg.db_path)})')
 		return
 	}
-	mut conn := store.open_conn(cfg.db_path)!
+	mut db := store.open_db(cfg.db_path)!
 	defer {
-		conn.close()
+		db.close() or {}
 	}
-	uv := conn.query_i64('PRAGMA user_version;') or { 0 }
-	qc := conn.query_text('PRAGMA quick_check;') or { 'error' }
-	files_n := conn.query_i64('SELECT COUNT(*) FROM files') or { 0 }
-	emb_files := conn.query_i64('SELECT COUNT(DISTINCT path) FROM embedding_vectors') or { 0 }
-	emb_chunks := conn.query_i64('SELECT COUNT(*) FROM embedding_vectors') or { 0 }
+	uv := db.q_int('PRAGMA user_version;') or { 0 }
+	qc := db.q_string('PRAGMA quick_check;') or { 'error' }
+	files_n := sql db {
+		select count from store.FileRow
+	} or { 0 }
+	emb_files := db.q_int('SELECT COUNT(DISTINCT path) FROM embedding_vectors') or { 0 }
+	emb_chunks := sql db {
+		select count from store.EmbeddingVectorRow
+	} or { 0 }
 	println('  path:             ${home_short(cfg.db_path)} (${format_bytes(u64(os.file_size(cfg.db_path)))})')
 	println('  schema_version:   ${uv}')
 	println('  quick_check:      ${qc}')

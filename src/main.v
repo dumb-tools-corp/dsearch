@@ -5,13 +5,12 @@ import cli
 import config
 
 fn print_help() {
-	println('dsearch ${config.app_version} — local hybrid semantic + lexical desktop search engine (V + C++17 ONNX)')
-	println('')
-	println('Usage: dsearch <COMMAND> [OPTIONS]')
-	println('')
+	println('dsearch ${config.app_version} — local hybrid semantic + lexical desktop search engine on V.\n')
+	println('Usage: dsearch <COMMAND> [OPTIONS]\n')
 	println('Commands:')
 	println('  search, find    Search indexed files, PDFs, notes, documents, and images')
 	println('  query           Machine-readable JSON search output (with preview rendering)')
+	println('  serve           Start a web server')
 	println('  index           Manage index (sync, sync-images, embed, stats)')
 	println('  daemon          Run the background inotify file watcher and incremental indexer')
 	println('  ocr             Run PP-OCR on a clipboard entry or image file')
@@ -39,7 +38,7 @@ fn run_main() ! {
 	cmd := args[0]
 	rest := args[1..]
 
-	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query'] {
+	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query', 'serve'] {
 		cfg.ensure_required_dependencies()!
 	}
 
@@ -49,6 +48,9 @@ fn run_main() ! {
 		}
 		'query' {
 			cli.run_search(&cfg, rest, true)!
+		}
+		'serve' {
+			cli.serve()!
 		}
 		'index' {
 			cli.run_index(&cfg, rest)!

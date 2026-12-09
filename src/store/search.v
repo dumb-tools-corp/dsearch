@@ -1,5 +1,6 @@
 module store
 
+import db.sqlite
 import math
 import os
 import domain
@@ -26,9 +27,6 @@ struct BestChunk {
 	similarity f32
 	page_no    int
 	snippet    string
-	is_dir     bool
-	mtime      i64
-	size       i64
 }
 
 struct FuzzyCand {
@@ -37,10 +35,46 @@ struct FuzzyCand {
 	idf  f64
 }
 
+@[inline]
+fn hex_nibble(c u8) int {
+	if c >= `0` && c <= `9` {
+		return int(c - `0`)
+	}
+	if c >= `a` && c <= `f` {
+		return int(c - `a`) + 10
+	}
+	if c >= `A` && c <= `F` {
+		return int(c - `A`) + 10
+	}
+	return -1
+}
+
+@[inline]
+fn decode_hex_f32_le(hex_str string, idx int) ?f32 {
+	off := idx * 8
+	h0 := hex_nibble(hex_str[off])
+	h1 := hex_nibble(hex_str[off + 1])
+	h2 := hex_nibble(hex_str[off + 2])
+	h3 := hex_nibble(hex_str[off + 3])
+	h4 := hex_nibble(hex_str[off + 4])
+	h5 := hex_nibble(hex_str[off + 5])
+	h6 := hex_nibble(hex_str[off + 6])
+	h7 := hex_nibble(hex_str[off + 7])
+	if (h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7) < 0 {
+		return none
+	}
+	b0 := u32((h0 << 4) | h1)
+	b1 := u32((h2 << 4) | h3)
+	b2 := u32((h4 << 4) | h5)
+	b3 := u32((h6 << 4) | h7)
+	bits := b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+	return math.f32_from_bits(bits)
+}
+
 pub fn (r &SqliteIndexRepository) list_recent_files(limit int) ![]domain.SearchHit {
-	mut conn := r.connect()!
+	mut db := r.connect()!
 	defer {
-		conn.close()
+		db.close() or {}
 	}
 	lim := if limit < 1 {
 		1
@@ -49,22 +83,24 @@ pub fn (r &SqliteIndexRepository) list_recent_files(limit int) ![]domain.SearchH
 	} else {
 		limit
 	}
-	mut st := conn.prepare('SELECT f.path, f.mtime, f.size, f.is_dir, COALESCE(dm.has_body, 0)
-		FROM files f
-		LEFT JOIN doc_meta dm ON dm.path = f.path
-		ORDER BY f.mtime DESC
-		LIMIT ?1')!
-	defer {
-		st.finalize()
+	files := sql db {
+		select from FileRow order by mtime desc limit lim
+	}!
+	mut has_body_map := map[string]bool{}
+	if files.len > 0 {
+		paths := files.map(it.path)
+		metas := sql db {
+			select from DocMetaRow where path in paths
+		}!
+		for m in metas {
+			has_body_map[m.path] = m.has_body != 0
+		}
 	}
-	st.bind_int(1, lim)
-	mut hits := []domain.SearchHit{}
-	for st.step() == sqlite_row {
-		p := st.col_text(0)
-		mt := st.col_i64(1)
-		sz := st.col_i64(2)
-		is_dir := st.col_i64(3) != 0
-		has_body := st.col_i64(4) != 0
+	mut hits := []domain.SearchHit{cap: files.len}
+	for f in files {
+		p := f.path
+		is_dir := f.is_dir != 0
+		has_body := has_body_map[p]
 		is_img := !is_dir && domain.is_image_extension(p)
 		source := if is_dir {
 			'dir'
@@ -76,20 +112,20 @@ pub fn (r &SqliteIndexRepository) list_recent_files(limit int) ![]domain.SearchH
 			'file'
 		}
 		hits << domain.SearchHit{
-			path: p
-			name: os.base(p)
-			source: source
-			score: 1.0
-			coverage: 1.0
-			is_dir: is_dir
-			mtime: mt
-			size: if sz > 0 { u64(sz) } else { u64(0) }
+			path:        p
+			name:        os.base(p)
+			source:      source
+			score:       1.0
+			coverage:    1.0
+			is_dir:      is_dir
+			mtime:       f.mtime
+			size:        if f.size > 0 { u64(f.size) } else { u64(0) }
 			has_explain: true
-			explain: domain.ScoreBreakdown{
-				final_score: 1.0
-				coverage: 1.0
+			explain:     domain.ScoreBreakdown{
+				final_score:         1.0
+				coverage:            1.0
 				coverage_multiplier: 1.0
-				channels: ['filter']
+				channels:            ['filter']
 			}
 		}
 	}
@@ -112,37 +148,32 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 		return []domain.SearchHit{}
 	}
 
-	mut conn := r.connect()!
+	mut db := r.connect()!
 	defer {
-		conn.close()
+		db.close() or {}
 	}
-	mut st := conn.prepare('SELECT ev.path, ev.page_no, ev.snippet, ev.dimensions, ev.vector,
-			f.is_dir, f.mtime, f.size
-		FROM embedding_vectors ev
-		JOIN files f ON f.path = ev.path
-		WHERE ev.model_id = ?1 AND ev.modality = ?2')!
-	defer {
-		st.finalize()
-	}
-	st.bind_text(1, model_id)
-	st.bind_text(2, modality)
+	rows := sql db {
+		select path, page_no, snippet, dimensions, vector from EmbeddingVectorRow
+		where model_id == model_id && modality == modality
+	}!
 
 	min_sim := if modality == 'clip' { f32(0.22) } else { f32(0.30) }
 	q_len := query_vector.len
+	expected_hex_len := q_len * 8
 	mut best_by_path := map[string]BestChunk{}
 
-	for st.step() == sqlite_row {
-		dims := st.col_int(3)
-		blob_ptr, blob_len := st.col_blob_ptr(4)
-		if dims != q_len || blob_ptr == unsafe { nil } || blob_len != dims * 4 {
+	for row in rows {
+		if row.dimensions != q_len || row.vector.len != expected_hex_len {
 			continue
 		}
-		floats := unsafe { &f32(blob_ptr) }
 		mut dot := f32(0.0)
 		mut norm_sq := f32(0.0)
 		mut valid := true
 		for i := 0; i < q_len; i++ {
-			v := unsafe { floats[i] }
+			v := decode_hex_f32_le(row.vector, i) or {
+				valid = false
+				break
+			}
 			if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) {
 				valid = false
 				break
@@ -157,26 +188,40 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 		if sim < min_sim {
 			continue
 		}
-		p := st.col_text(0)
-		if prev := best_by_path[p] {
+		if prev := best_by_path[row.path] {
 			if sim <= prev.similarity {
 				continue
 			}
 		}
-		page_no := if st.is_null(1) { 0 } else { st.col_int(1) }
-		best_by_path[p] = BestChunk{
+		best_by_path[row.path] = BestChunk{
 			similarity: sim
-			page_no: page_no
-			snippet: st.col_text(2)
-			is_dir: st.col_i64(5) != 0
-			mtime: st.col_i64(6)
-			size: st.col_i64(7)
+			page_no:    row.page_no or { 0 }
+			snippet:    row.snippet
 		}
 	}
 
-	mut scored := []domain.SearchHit{cap: best_by_path.len}
+	if best_by_path.len == 0 {
+		return []domain.SearchHit{}
+	}
+
+	matched_paths := best_by_path.keys()
+	mut file_map := map[string]FileRow{}
+	for start := 0; start < matched_paths.len; start += 500 {
+		end := if start + 500 < matched_paths.len { start + 500 } else { matched_paths.len }
+		batch := matched_paths[start..end].clone()
+		file_rows := sql db {
+			select from FileRow where path in batch
+		}!
+		for f in file_rows {
+			file_map[f.path] = f
+		}
+	}
+
+	mut scored := []domain.SearchHit{cap: file_map.len}
 	for p, best in best_by_path {
-		is_img := !best.is_dir && domain.is_image_extension(p)
+		f := file_map[p] or { continue }
+		is_dir := f.is_dir != 0
+		is_img := !is_dir && domain.is_image_extension(p)
 		sim64 := f64(best.similarity)
 		clean := domain.collapse_whitespace(best.snippet)
 		snip := if clean.runes().len > 160 {
@@ -184,7 +229,7 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 		} else {
 			clean
 		}
-		source := if best.is_dir {
+		source := if is_dir {
 			'dir'
 		} else if is_img {
 			'image'
@@ -192,24 +237,24 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 			'doc'
 		}
 		scored << domain.SearchHit{
-			path: p
-			name: os.base(p)
-			source: source
-			score: sim64
-			vec: domain.round3(sim64)
-			coverage: 1.0
-			snippet: snip
-			is_dir: best.is_dir
-			page: best.page_no
-			mtime: best.mtime
-			size: if best.size > 0 { u64(best.size) } else { u64(0) }
+			path:        p
+			name:        os.base(p)
+			source:      source
+			score:       sim64
+			vec:         domain.round3(sim64)
+			coverage:    1.0
+			snippet:     snip
+			is_dir:      is_dir
+			page:        best.page_no
+			mtime:       f.mtime
+			size:        if f.size > 0 { u64(f.size) } else { u64(0) }
 			has_explain: true
-			explain: domain.ScoreBreakdown{
-				dense_vector_sim: domain.round3(sim64)
-				final_score: domain.round3(sim64)
-				coverage: 1.0
+			explain:     domain.ScoreBreakdown{
+				dense_vector_sim:    domain.round3(sim64)
+				final_score:         domain.round3(sim64)
+				coverage:            1.0
 				coverage_multiplier: 1.0
-				channels: ['vector:${modality}']
+				channels:            ['vector:${modality}']
 			}
 		}
 	}
@@ -222,12 +267,12 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 	// Populate OCR snippets for top CLIP image hits via PK lookup.
 	for mut hit in scored {
 		if hit.snippet.len == 0 && hit.source == 'image' {
-			mut st_img := conn.prepare('SELECT ocr_text FROM image_cache WHERE path = ?1') or {
-				continue
-			}
-			st_img.bind_text(1, hit.path)
-			if st_img.step() == sqlite_row {
-				clean := domain.collapse_whitespace(st_img.col_text(0))
+			hit_path := hit.path
+			imgs := sql db {
+				select ocr_text from ImageCacheRow where path == hit_path limit 1
+			} or { continue }
+			if imgs.len > 0 {
+				clean := domain.collapse_whitespace(imgs[0].ocr_text)
 				if clean.len > 0 {
 					hit.snippet = if clean.runes().len > 160 {
 						'${domain.take_runes(clean, 160)}…'
@@ -236,7 +281,6 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 					}
 				}
 			}
-			st_img.finalize()
 		}
 	}
 	return scored
@@ -281,25 +325,24 @@ fn select_fts_tokens(unique_toks []string, max_tokens int) []string {
 }
 
 pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) ![]domain.SearchHit {
-	mut conn := r.connect()!
+	mut db := r.connect()!
 	defer {
-		conn.close()
+		db.close() or {}
 	}
 	q_tokens := domain.tokenize_content(query)
 	q_lower := query.to_lower()
 
 	mut meta_map := map[string]FileMeta{}
 	mut fname_scores := map[string]f64{}
-	mut st_files := conn.prepare('SELECT path, is_dir, mtime, size FROM files')!
-	for st_files.step() == sqlite_row {
-		p := st_files.col_text(0)
-		is_dir := st_files.col_i64(1) != 0
-		mt := st_files.col_i64(2)
-		sz := st_files.col_i64(3)
+	file_rows := sql db {
+		select from FileRow
+	}!
+	for f in file_rows {
+		p := f.path
 		meta_map[p] = FileMeta{
-			is_dir: is_dir
-			mtime: mt
-			size: if sz > 0 { u64(sz) } else { u64(0) }
+			is_dir: f.is_dir != 0
+			mtime:  f.mtime
+			size:   if f.size > 0 { u64(f.size) } else { u64(0) }
 		}
 		if mode != 'content' {
 			fs_score := domain.score_filename_match(p, os.base(p), q_lower, q_tokens)
@@ -308,7 +351,6 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			}
 		}
 	}
-	st_files.finalize()
 
 	if mode == 'files' {
 		mut hits := []domain.SearchHit{cap: fname_scores.len}
@@ -322,21 +364,21 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 				'file'
 			}
 			hits << domain.SearchHit{
-				path: p
-				name: os.base(p)
-				source: src
-				score: sc
-				coverage: 1.0
-				is_dir: m.is_dir
-				mtime: m.mtime
-				size: m.size
+				path:        p
+				name:        os.base(p)
+				source:      src
+				score:       sc
+				coverage:    1.0
+				is_dir:      m.is_dir
+				mtime:       m.mtime
+				size:        m.size
 				has_explain: true
-				explain: domain.ScoreBreakdown{
-					filename_bonus: domain.round2(sc)
-					coverage: 1.0
+				explain:     domain.ScoreBreakdown{
+					filename_bonus:      domain.round2(sc)
+					coverage:            1.0
 					coverage_multiplier: 1.0
-					final_score: domain.round2(sc)
-					channels: ['filename']
+					final_score:         domain.round2(sc)
+					channels:            ['filename']
 				}
 			}
 		}
@@ -359,23 +401,23 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 	// 1. Sparse TF-IDF query expansion + postings dot product.
 	mut raw_weights := map[string]f64{}
 	mut term_slots := map[string][]string{}
-	mut st_idf := conn.prepare('SELECT idf FROM idf_stats WHERE term = ?1')!
 	for tok in unique_toks {
 		key := 'w:${tok}'
-		st_idf.reset()
-		st_idf.bind_text(1, key)
-		if st_idf.step() == sqlite_row {
-			raw_weights[key] = st_idf.col_f64(0)
+		idf_rows := sql db {
+			select from IdfStatRow where term == key limit 1
+		}!
+		if idf_rows.len > 0 {
+			raw_weights[key] = idf_rows[0].idf
 			term_slots[key] = [tok]
 		} else if tok.runes().len >= 4 {
 			prefix := domain.take_runes(tok, 2)
-			mut st_like := conn.prepare('SELECT term, idf FROM idf_stats WHERE term LIKE ?1 LIMIT 400')!
-			st_like.bind_text(1, 'w:${prefix}%')
+			like_pat := 'w:${prefix}%'
+			like_rows := sql db {
+				select from IdfStatRow where term like like_pat limit 400
+			}!
 			mut cands := []FuzzyCand{}
-			for st_like.step() == sqlite_row {
-				ct := st_like.col_text(0)
-				idf := st_like.col_f64(1)
-				cw := ct.all_after('w:')
+			for lr in like_rows {
+				cw := lr.term.all_after('w:')
 				sim := if cw.starts_with(tok) {
 					0.92
 				} else {
@@ -383,13 +425,12 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 				}
 				if sim >= 0.78 {
 					cands << FuzzyCand{
-						sim: sim
-						term: ct
-						idf: idf
+						sim:  sim
+						term: lr.term
+						idf:  lr.idf
 					}
 				}
 			}
-			st_like.finalize()
 			cands.sort(a.sim > b.sim)
 			max_c := if cands.len < 3 { cands.len } else { 3 }
 			for i := 0; i < max_c; i++ {
@@ -403,13 +444,13 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 	}
 	for i := 0; i + 1 < q_tokens.len; i++ {
 		bk := 'b:${q_tokens[i]}_${q_tokens[i + 1]}'
-		st_idf.reset()
-		st_idf.bind_text(1, bk)
-		if st_idf.step() == sqlite_row {
-			raw_weights[bk] = st_idf.col_f64(0) * 1.35
+		bg_rows := sql db {
+			select from IdfStatRow where term == bk limit 1
+		}!
+		if bg_rows.len > 0 {
+			raw_weights[bk] = bg_rows[0].idf * 1.35
 		}
 	}
-	st_idf.finalize()
 
 	mut norm_sq := 0.0
 	for _, w in raw_weights {
@@ -424,15 +465,14 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 
 	mut cos_scores := map[string]f64{}
 	mut matched_slots := map[string]map[string]bool{}
-	mut st_post := conn.prepare('SELECT path, weight FROM term_postings WHERE term = ?1')!
 	for term, qw in raw_weights {
-		st_post.reset()
-		st_post.bind_text(1, term)
 		slots := term_slots[term]
-		for st_post.step() == sqlite_row {
-			p := st_post.col_text(0)
-			dw := st_post.col_f64(1)
-			cos_scores[p] += qw * dw
+		post_rows := sql db {
+			select path, weight from TermPostingRow where term == term
+		}!
+		for pr in post_rows {
+			p := pr.path
+			cos_scores[p] += qw * pr.weight
 			if slots.len > 0 {
 				if p !in matched_slots {
 					matched_slots[p] = map[string]bool{}
@@ -443,7 +483,6 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			}
 		}
 	}
-	st_post.finalize()
 
 	// 2. FTS5 BM25 search with corrected 3-column weights (path=0, title=10, body=1).
 	mut fts_hits := map[string]FtsHit{}
@@ -456,30 +495,30 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			queries << quoted.join(' OR ')
 			is_and_flags << false
 		}
+		fts_lim := (limit * 3).str()
 		for qi, fq in queries {
 			is_and := is_and_flags[qi]
 			if !is_and && fts_hits.len >= 5 {
 				break
 			}
-			mut st_fts := conn.prepare('SELECT path, bm25(files_fts, 0.0, 10.0, 1.0) AS rank,
-				snippet(files_fts, 2, \'\', \'\', \'…\', 18) AS snip
-				FROM files_fts WHERE files_fts MATCH ?1 ORDER BY rank LIMIT ?2') or { continue }
-			st_fts.bind_text(1, fq)
-			st_fts.bind_int(2, limit * 3)
-			for st_fts.step() == sqlite_row {
-				p := st_fts.col_text(0)
-				rank := st_fts.col_f64(1)
+			fts_rows := db.exec_param_many("SELECT path, bm25(files_fts, 0.0, 10.0, 1.0) AS rank,
+				snippet(files_fts, 2, '', '', '…', 18) AS snip
+				FROM files_fts WHERE files_fts MATCH ?1 ORDER BY rank LIMIT CAST(?2 AS INTEGER)",
+				[fq, fts_lim]) or { continue }
+			for row in fts_rows {
+				p := row.vals[0]
+				rank := row.vals[1].f64()
 				bm25_pos := if -rank > 0.0 { -rank } else { 0.0 }
-				snip := domain.collapse_whitespace(st_fts.col_text(2))
+				snip := domain.collapse_whitespace(row.vals[2])
 				mut upd := true
 				if prev := fts_hits[p] {
 					upd = (is_and && !prev.is_and) || bm25_pos > prev.bm25
 				}
 				if upd {
 					fts_hits[p] = FtsHit{
-						bm25: bm25_pos
+						bm25:    bm25_pos
 						snippet: snip
-						is_and: is_and
+						is_and:  is_and
 					}
 				}
 				if is_and {
@@ -491,7 +530,6 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 					}
 				}
 			}
-			st_fts.finalize()
 		}
 	}
 
@@ -508,7 +546,7 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 		}
 	}
 	if trigram_toks.len > 0 {
-		trigram_hits = search_trigram_pages(&conn, trigram_toks, limit, mut matched_slots)
+		trigram_hits = search_trigram_pages(&db, trigram_toks, limit, mut matched_slots)
 	}
 
 	// 4. Combine candidates and score.
@@ -584,19 +622,19 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			'file'
 		}
 		scored << domain.SearchHit{
-			path: p
-			name: os.base(p)
-			source: src
-			score: b.final_score
-			vec: b.tfidf_cosine
-			fts: b.bm25_raw
-			coverage: b.coverage
-			snippet: snip
-			is_dir: m.is_dir
-			mtime: m.mtime
-			size: m.size
+			path:        p
+			name:        os.base(p)
+			source:      src
+			score:       b.final_score
+			vec:         b.tfidf_cosine
+			fts:         b.bm25_raw
+			coverage:    b.coverage
+			snippet:     snip
+			is_dir:      m.is_dir
+			mtime:       m.mtime
+			size:        m.size
 			has_explain: true
-			explain: b
+			explain:     b
 		}
 	}
 
@@ -613,7 +651,7 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 	}
 
 	raw_query_norm := domain.collapse_whitespace(q_lower)
-	enrich_search_hits(&conn, mut scored, raw_query_norm, q_tokens)
+	enrich_search_hits(db, mut scored, raw_query_norm, q_tokens)
 	scored.sort(a.score > b.score)
 	if scored.len > limit {
 		scored = scored[..limit].clone()
@@ -621,7 +659,7 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 	return scored
 }
 
-fn search_trigram_pages(conn &RawConn, unique_toks []string, limit int, mut matched_slots map[string]map[string]bool) map[string]TrigramHit {
+fn search_trigram_pages(db &sqlite.DB, unique_toks []string, limit int, mut matched_slots map[string]map[string]bool) map[string]TrigramHit {
 	mut best_per_path_tok := map[string]map[string]TrigramHit{}
 	max_rows := if limit * 6 < 30 {
 		30
@@ -654,14 +692,11 @@ fn search_trigram_pages(conn &RawConn, unique_toks []string, limit int, mut matc
 		}
 		fts_q := grams.join(' OR ')
 		thresh := domain.fuzzy_token_threshold(tok)
-		mut st := conn.prepare('SELECT path, body FROM pdf_pages_trigram WHERE pdf_pages_trigram MATCH ?1 ORDER BY bm25(pdf_pages_trigram) LIMIT ?2') or {
-			continue
-		}
-		st.bind_text(1, fts_q)
-		st.bind_int(2, max_rows)
-		for st.step() == sqlite_row {
-			p := st.col_text(0)
-			body := st.col_text(1)
+		rows := db.exec_param_many('SELECT path, body FROM pdf_pages_trigram WHERE pdf_pages_trigram MATCH ?1 ORDER BY bm25(pdf_pages_trigram) LIMIT CAST(?2 AS INTEGER)',
+			[fts_q, max_rows.str()]) or { continue }
+		for row in rows {
+			p := row.vals[0]
+			body := row.vals[1]
 			mut best_sim := 0.0
 			mut best_line := ''
 			for line in body.split_into_lines() {
@@ -695,13 +730,12 @@ fn search_trigram_pages(conn &RawConn, unique_toks []string, limit int, mut matc
 				}
 				if upd {
 					best_per_path_tok[p][tok] = TrigramHit{
-						score: best_sim
+						score:   best_sim
 						snippet: best_line
 					}
 				}
 			}
 		}
-		st.finalize()
 	}
 
 	mut out := map[string]TrigramHit{}
@@ -716,7 +750,7 @@ fn search_trigram_pages(conn &RawConn, unique_toks []string, limit int, mut matc
 		}
 		if total > 0.0 {
 			out[p] = TrigramHit{
-				score: total
+				score:   total
 				snippet: snip
 			}
 		}
@@ -724,7 +758,7 @@ fn search_trigram_pages(conn &RawConn, unique_toks []string, limit int, mut matc
 	return out
 }
 
-fn query_candidate_pdf_pages(conn &RawConn, path string, raw_query_norm string, q_tokens []string) []domain.PageCandidate {
+fn query_candidate_pdf_pages(db &sqlite.DB, path string, raw_query_norm string, q_tokens []string) []domain.PageCandidate {
 	mut seen := map[string]bool{}
 	mut unique := []string{}
 	for t in q_tokens {
@@ -748,31 +782,29 @@ fn query_candidate_pdf_pages(conn &RawConn, path string, raw_query_norm string, 
 		queries << terms.join(' OR ')
 	}
 	for fq in queries {
-		mut st := conn.prepare('SELECT p.page_no, p.body, p.preview_path
+		rows := db.exec_param_many('SELECT p.page_no, p.body, p.preview_path
 			FROM pdf_pages_fts f
 			JOIN pdf_pages p ON p.path = f.path AND p.page_no = f.page_no
 			WHERE f.path = ?1 AND pdf_pages_fts MATCH ?2
 			ORDER BY bm25(pdf_pages_fts)
-			LIMIT 12') or { continue }
-		st.bind_text(1, path)
-		st.bind_text(2, fq)
-		mut pages := []domain.PageCandidate{}
-		for st.step() == sqlite_row {
-			pages << domain.PageCandidate{
-				page_no: st.col_int(0)
-				body: st.col_text(1)
-				preview: st.col_text(2)
+			LIMIT 12',
+			[path, fq]) or { continue }
+		if rows.len > 0 {
+			mut pages := []domain.PageCandidate{cap: rows.len}
+			for row in rows {
+				pages << domain.PageCandidate{
+					page_no: row.vals[0].int()
+					body:    row.vals[1]
+					preview: row.vals[2]
+				}
 			}
-		}
-		st.finalize()
-		if pages.len > 0 {
 			return pages
 		}
 	}
 	return []domain.PageCandidate{}
 }
 
-fn enrich_search_hits(conn &RawConn, mut scored []domain.SearchHit, raw_query_norm string, q_tokens []string) {
+fn enrich_search_hits(db sqlite.DB, mut scored []domain.SearchHit, raw_query_norm string, q_tokens []string) {
 	mut non_paged := []string{}
 	mut np_set := map[string]bool{}
 	for item in scored {
@@ -786,18 +818,16 @@ fn enrich_search_hits(conn &RawConn, mut scored []domain.SearchHit, raw_query_no
 	mut fts_titles := map[string]string{}
 	mut fts_bodies := map[string]string{}
 	if non_paged.len > 0 {
-		mut qs := []string{len: non_paged.len, init: '?'}
-		q_sql := 'SELECT path, title, body FROM files_fts WHERE path IN (${qs.join(',')})'
-		if mut st := conn.prepare(q_sql) {
-			for i, p in non_paged {
-				st.bind_text(i + 1, p)
+		for start := 0; start < non_paged.len; start += 500 {
+			end := if start + 500 < non_paged.len { start + 500 } else { non_paged.len }
+			batch := non_paged[start..end].clone()
+			fts_rows := sql db {
+				select from FileFtsRow where path in batch
+			} or { []FileFtsRow{} }
+			for row in fts_rows {
+				fts_titles[row.path] = row.title
+				fts_bodies[row.path] = row.body
 			}
-			for st.step() == sqlite_row {
-				p := st.col_text(0)
-				fts_titles[p] = st.col_text(1)
-				fts_bodies[p] = st.col_text(2)
-			}
-			st.finalize()
 		}
 	}
 
@@ -824,18 +854,18 @@ fn enrich_search_hits(conn &RawConn, mut scored []domain.SearchHit, raw_query_no
 			continue
 		}
 
-		mut pages := query_candidate_pdf_pages(conn, item.path, raw_query_norm, q_tokens)
+		mut pages := query_candidate_pdf_pages(&db, item.path, raw_query_norm, q_tokens)
 		if pages.len == 0 {
-			if mut st := conn.prepare('SELECT page_no, body, preview_path FROM pdf_pages WHERE path = ?1 ORDER BY page_no') {
-				st.bind_text(1, item.path)
-				for st.step() == sqlite_row {
-					pages << domain.PageCandidate{
-						page_no: st.col_int(0)
-						body: st.col_text(1)
-						preview: st.col_text(2)
-					}
+			item_path := item.path
+			pdf_rows := sql db {
+				select page_no, body, preview_path from PdfPageRow where path == item_path order by page_no
+			} or { []PdfPageRow{} }
+			for pr in pdf_rows {
+				pages << domain.PageCandidate{
+					page_no: pr.page_no
+					body:    pr.body
+					preview: pr.preview_path
 				}
-				st.finalize()
 			}
 		}
 		idx := domain.best_pdf_page(pages, raw_query_norm, q_tokens)
