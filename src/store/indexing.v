@@ -95,6 +95,59 @@ pub fn (r &SqliteIndexRepository) upsert_content_hash(path string, hash string, 
 	}!
 }
 
+pub struct ImageCacheMeta {
+pub mut:
+	path     string
+	mtime    i64
+	size     u64
+	has_text bool
+}
+
+pub fn (r &SqliteIndexRepository) load_image_cache_meta() !map[string]ImageCacheMeta {
+	mut db := r.connect()!
+	defer {
+		db.close() or {}
+	}
+	rows := db.exec('SELECT path, mtime, size,
+		CASE WHEN LENGTH(TRIM(caption_text)) > 0 OR LENGTH(TRIM(ocr_text)) > 0 THEN 1 ELSE 0 END
+		FROM image_cache')!
+	mut out := map[string]ImageCacheMeta{}
+	for row in rows {
+		if row.vals.len < 4 {
+			continue
+		}
+		sz := row.vals[2].i64()
+		out[row.vals[0]] = ImageCacheMeta{
+			path:     row.vals[0]
+			mtime:    row.vals[1].i64()
+			size:     if sz > 0 { u64(sz) } else { u64(0) }
+			has_text: row.vals[3].int() != 0
+		}
+	}
+	return out
+}
+
+pub fn (r &SqliteIndexRepository) load_image_cache_entry(path string) ?domain.CachedImage {
+	mut db := r.connect() or { return none }
+	defer {
+		db.close() or {}
+	}
+	rows := sql db {
+		select from ImageCacheRow where path == path limit 1
+	} or { return none }
+	if rows.len == 0 {
+		return none
+	}
+	row := rows[0]
+	return domain.CachedImage{
+		path:         row.path
+		mtime:        row.mtime
+		size:         if row.size > 0 { u64(row.size) } else { u64(0) }
+		ocr_text:     row.ocr_text
+		caption_text: row.caption_text
+	}
+}
+
 pub fn (r &SqliteIndexRepository) load_image_cache() !map[string]domain.CachedImage {
 	mut db := r.connect()!
 	defer {
@@ -394,12 +447,13 @@ pub fn (r &SqliteIndexRepository) load_embedded_paths(model_id string, modality 
 	defer {
 		db.close() or {}
 	}
-	rows := sql db {
-		select path from EmbeddingVectorRow where model_id == model_id && modality == modality
-	}!
+	rows := db.exec_param_many('SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2',
+		[model_id, modality])!
 	mut out := map[string]bool{}
 	for row in rows {
-		out[row.path] = true
+		if row.vals.len > 0 {
+			out[row.vals[0]] = true
+		}
 	}
 	return out
 }
@@ -542,6 +596,7 @@ pub fn (r &SqliteIndexRepository) record_worker_metric(task string, duration_ms 
 	sql db {
 		insert metric into WorkerMetricRow
 	}!
+	db.exec('DELETE FROM worker_metrics WHERE metric_id < (SELECT MAX(metric_id) - 500 FROM worker_metrics)') or {}
 }
 
 pub fn (r &SqliteIndexRepository) rename_path(old_path string, new_path string, is_dir bool) !int {

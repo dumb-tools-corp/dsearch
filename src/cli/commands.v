@@ -361,6 +361,13 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 		}
 		'sync' {
 			no_images := '--no-images' in rest
+			fast := '--fast' in rest
+			do_recover := '--recover' in rest
+			quiet := '--quiet' in rest
+			app.install_stop_signals()
+			if do_recover {
+				repo.recover_interrupted_jobs() or {}
+			}
 			scanner := fs.new_scanner(cfg.search_roots, cfg.settings.search.excluded_directories,
 				cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden)
 			extractor := fs.CompositeTextExtractor{
@@ -380,8 +387,14 @@ pub fn run_index(cfg &config.AppConfig, args []string) ! {
 				extractor: &extractor
 				ml:        &engine
 			}
-			summary := sync_svc.sync(!no_images)!
-			println(json2.encode(summary, prettify: true))
+			summary := if fast {
+				sync_svc.sync_fast(!no_images)!
+			} else {
+				sync_svc.sync(!no_images)!
+			}
+			if !quiet {
+				println(json2.encode(summary, prettify: true))
+			}
 		}
 		'sync-images' {
 			mut limit := 0
@@ -444,26 +457,6 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 	no_images := '--no-images' in args
 	app.install_stop_signals()
 
-	mut repo := store.open_repo(cfg.db_path)!
-	scanner := fs.new_scanner(cfg.search_roots, cfg.settings.search.excluded_directories,
-		cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden)
-	extractor := fs.CompositeTextExtractor{
-		images:    cfg.settings.indexing.images
-		notes:     cfg.settings.indexing.notes
-		documents: cfg.settings.indexing.documents
-	}
-	mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed, cfg.settings.models.ocr_handwriting,
-		cfg.inference_threads, cfg.settings.resources.model_idle_timeout_seconds)
-	defer {
-		engine.free()
-	}
-	mut sync_svc := app.SyncService{
-		cfg:       cfg
-		repo:      &repo
-		scanner:   &scanner
-		extractor: &extractor
-		ml:        &engine
-	}
 	mut watcher := fs.new_inotify_watcher(cfg.search_roots, cfg.settings.search.excluded_directories,
 		cfg.settings.search.include_hidden, cfg.settings.search.scan_max_depth)!
 	defer {
@@ -472,8 +465,6 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 
 	mut wsvc := app.WatcherService{
 		cfg:          cfg
-		repo:         &repo
-		sync_service: &sync_svc
 		watcher:      &watcher
 		spawn_images: !no_images
 	}

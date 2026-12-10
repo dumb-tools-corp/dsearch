@@ -8,14 +8,10 @@ CXXFLAGS ?= -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -I/usr/incl
 
 ORT_STATIC ?= $(firstword $(wildcard $(HOME)/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/libonnxruntime.a))
 ifneq ($(ORT_STATIC),)
-  ORT_LDFLAGS := $(ORT_STATIC) -ldl -lpthread
   CXXFLAGS += -DDSEARCH_HAVE_ORT_STATIC=1
-else
-  ORT_LDFLAGS := -ldl -lpthread
 endif
 
-ML_LIB := $(CURDIR)/cpp/libdsearch_ml.a
-V_LDFLAGS := -ldflags "$(ML_LIB) $(ORT_LDFLAGS) -lstdc++ -lsqlite3 -lm"
+ML_LIB := cpp/libdsearch_ml.a
 
 .PHONY: all build release run test check fmt install models service uninstall clean help
 
@@ -23,19 +19,24 @@ all: check test build
 
 $(ML_LIB): cpp/ml_ffi.cpp cpp/ml_ffi.h cpp/ort_min_api.h
 	$(CXX) $(CXXFLAGS) -c cpp/ml_ffi.cpp -o cpp/ml_ffi.o
+	rm -f $(ML_LIB)
+ifneq ($(ORT_STATIC),)
+	ar rcsT $(ML_LIB) $(CURDIR)/cpp/ml_ffi.o $(ORT_STATIC)
+else
 	ar rcs $(ML_LIB) cpp/ml_ffi.o
+endif
 
 build: $(ML_LIB)
-	v -cc gcc $(V_LDFLAGS) -o dsearch src
+	v -cc gcc -o dsearch src
 
 release: $(ML_LIB)
-	v -prod -cc gcc $(V_LDFLAGS) -o dsearch src
+	v -prod -cc gcc -o dsearch src
 
 run: build
 	./dsearch daemon
 
 test: $(ML_LIB)
-	v -cc gcc $(V_LDFLAGS) test src
+	v -cc gcc test src
 
 check: $(ML_LIB)
 	v -check src

@@ -7,3 +7,6 @@ cpp/*.a
 # Environment / local secrets
 .env
 .env*.local
+
+# local build artifact
+/src/src

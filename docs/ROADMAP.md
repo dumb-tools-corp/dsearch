@@ -2,15 +2,15 @@
 
 This document records the planned direction and scope boundaries for `dsearch`.
 
-## 1. Detangle `dsearch` from Web Features
+## 1. Detangle `dsearch` from Web Features *(Completed)*
 
-- Remove all remaining references, configuration (`[web]` — `enabled`, `auto_index`, `allow_domains`, `exclude_domains`, `exclude_patterns`, snapshots, visits, versioning), and web-capture features from `dsearch`.
-- Web capture, domain filtering, and browser/web-specific workflows belong in a **separate companion application**, not inside `dsearch`.
+- Removed the bundled HTTP server (`dsearch serve`), calendar integration, `[web]` / `[conversations]` configuration blocks, and legacy SQLite `web_*` / `conversations` / `messages` tables (dropped automatically in schema v11).
+- Web capture, domain filtering, and browser/web-specific workflows live in a **separate companion application**, not inside `dsearch`.
 
 ## 2. Clean Ingestion Boundary for Companion Applications
 
-- `dsearch` should stay focused on doing one thing well: **indexing content and providing fast hybrid search**.
-- External/companion applications will leverage `dsearch` by supplying content for it to index — for example, passing a saved web page or an AI chat page to `dsearch`, which indexes it and makes it searchable without `dsearch` needing built-in web-capture logic.
+- Keep `dsearch` focused on doing one thing well: **indexing content and providing fast hybrid search**.
+- Allow external/companion applications to supply content to `dsearch` for indexing — for example, passing a saved web page or an AI chat transcript for indexing and search without embedding web-capture logic in `dsearch`.
 
 ## 3. Additional Indexable File Formats
 

@@ -47,7 +47,7 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 
 	mut existing := s.repo.load_file_records()!
 	mut content_hashes := s.repo.load_content_hashes()!
-	mut img_cached := s.repo.load_image_cache()!
+	mut img_cached := s.repo.load_image_cache_meta()!
 	doc_has_body := s.repo.load_doc_has_body()!
 	text_embedded := if s.cfg.embeddings_enabled {
 		s.repo.load_embedded_paths(ml.text_model_id, 'text')!
@@ -154,7 +154,7 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 				clip_miss := !clip_embedded[p_str]
 				mut txt_avail := false
 				if ic := img_cached[p_str] {
-					txt_avail = domain.compose_image_body(ic.caption_text, ic.ocr_text).trim_space().len > 0
+					txt_avail = ic.has_text
 				}
 				embedding_missing = clip_miss || (txt_avail && !text_embedded[p_str])
 			} else if !is_paged_doc {
@@ -177,8 +177,8 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 
 		title := os.base(p_str)
 		if is_img {
-			if ic := img_cached[p_str] {
-				if ic.mtime == entry.mtime && ic.size == entry.size {
+			if ic_meta := img_cached[p_str] {
+				if ic_meta.mtime == entry.mtime && ic_meta.size == entry.size {
 					if !content_changed {
 						continue
 					}
@@ -186,21 +186,23 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 						pending_images++
 						continue
 					}
-					body := domain.compose_image_body(ic.caption_text, ic.ocr_text)
-					terms := domain.extract_doc_terms(title, ic.ocr_text, ic.caption_text)
-					s.repo.upsert_document(&entry, title, body, body.len > 0, terms)!
-					if allow_heavy_ml && s.cfg.embeddings_enabled && !spawn_images {
-						if body.trim_space().len > 0 && current_hash.len > 0 {
-							chunks := ml.chunk_plain_text(body)
-							if vecs := s.ml.embed_document_chunks(chunks) {
-								s.repo.replace_text_embeddings(p_str, ml.text_model_id, 'text',
-									vecs, current_hash)!
+					if ic := s.repo.load_image_cache_entry(p_str) {
+						body := domain.compose_image_body(ic.caption_text, ic.ocr_text)
+						terms := domain.extract_doc_terms(title, ic.ocr_text, ic.caption_text)
+						s.repo.upsert_document(&entry, title, body, body.len > 0, terms)!
+						if allow_heavy_ml && s.cfg.embeddings_enabled && !spawn_images {
+							if body.trim_space().len > 0 && current_hash.len > 0 {
+								chunks := ml.chunk_plain_text(body)
+								if vecs := s.ml.embed_document_chunks(chunks) {
+									s.repo.replace_text_embeddings(p_str, ml.text_model_id, 'text',
+										vecs, current_hash)!
+								}
 							}
-						}
-						if current_hash.len > 0 {
-							if cvec := s.ml.embed_image(p_str) {
-								s.repo.upsert_embedding(p_str, ml.clip_model_id, 'clip', cvec,
-									current_hash)!
+							if current_hash.len > 0 {
+								if cvec := s.ml.embed_image(p_str) {
+									s.repo.upsert_embedding(p_str, ml.clip_model_id, 'clip', cvec,
+										current_hash)!
+								}
 							}
 						}
 					}
@@ -210,7 +212,7 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 				}
 			}
 			pending_images++
-			if !content_changed {
+			if !content_changed || (!file_changed && spawn_images && p_str in existing) {
 				continue
 			}
 			terms := domain.extract_doc_terms(title, '', '')
@@ -394,7 +396,7 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_unchanged_has
 	}
 
 	write_compat_files(s.cfg.cache_txt, s.cfg.rev_file, entries)!
-	s.unload_idle_models()
+	s.ml.force_unload_all()
 	trim_process_heap()
 
 	return domain.SyncSummary{
