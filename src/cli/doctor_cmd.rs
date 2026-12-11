@@ -110,34 +110,36 @@ pub fn build_report(args: &DoctorArgs, cfg: &AppConfig) -> Result<Value> {
         }
     }
 
-    // 1. Kernel inotify watches check
-    match read_inotify_max_watches() {
-        Some(watches) => {
-            let ok = watches >= RECOMMENDED_INOTIFY_WATCHES;
-            if !ok {
-                manual_actions.push(
+    // 1. Kernel inotify watches check (Linux only)
+    if cfg!(target_os = "linux") {
+        match read_inotify_max_watches() {
+            Some(watches) => {
+                let ok = watches >= RECOMMENDED_INOTIFY_WATCHES;
+                if !ok {
+                    manual_actions.push(
                     "Increase inotify watches: sudo sysctl -w fs.inotify.max_user_watches=524288"
                         .into(),
                 );
-            }
-            check(
-                "system:inotify-watches",
-                ok,
-                if ok {
-                    format!("fs.inotify.max_user_watches={watches} (recommended >= {RECOMMENDED_INOTIFY_WATCHES})")
-                } else {
-                    format!(
+                }
+                check(
+                    "system:inotify-watches",
+                    ok,
+                    if ok {
+                        format!("fs.inotify.max_user_watches={watches} (recommended >= {RECOMMENDED_INOTIFY_WATCHES})")
+                    } else {
+                        format!(
                         "fs.inotify.max_user_watches={watches} is below recommended {RECOMMENDED_INOTIFY_WATCHES}; large workspaces may miss events"
                     )
-                },
-            );
-        }
-        None => {
-            check(
-                "system:inotify-watches",
-                false,
-                "could not read /proc/sys/fs/inotify/max_user_watches".into(),
-            );
+                    },
+                );
+            }
+            None => {
+                check(
+                    "system:inotify-watches",
+                    false,
+                    "could not read /proc/sys/fs/inotify/max_user_watches".into(),
+                );
+            }
         }
     }
 
@@ -438,7 +440,9 @@ mod tests {
         let fixes = report["fixes_applied"].as_array().unwrap();
         assert!(fixes.len() >= 2);
         let checks = report["checks"].as_array().unwrap();
-        assert!(checks.iter().any(|c| c["name"] == "system:inotify-watches"));
+        if cfg!(target_os = "linux") {
+            assert!(checks.iter().any(|c| c["name"] == "system:inotify-watches"));
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -1,4 +1,5 @@
 use crate::error::{DsearchError, Result};
+use crate::ports::watcher::{FsChangeEvent, FsWatcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -17,21 +18,6 @@ const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_ONLYDIR;
 
 const COOKIE_TTL: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Clone)]
-pub enum FsChangeEvent {
-    Renamed {
-        old_path: PathBuf,
-        new_path: PathBuf,
-        is_dir: bool,
-    },
-    Deleted {
-        path: PathBuf,
-        is_dir: bool,
-    },
-    Modified,
-    Overflow,
-}
 
 pub struct LinuxInotifyWatcher {
     fd: i32,
@@ -356,6 +342,24 @@ impl LinuxInotifyWatcher {
         }
 
         Ok(out)
+    }
+}
+
+impl FsWatcher for LinuxInotifyWatcher {
+    fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<FsChangeEvent>> {
+        LinuxInotifyWatcher::poll_events(self, timeout_ms)
+    }
+
+    fn has_pending_cookies(&self) -> bool {
+        LinuxInotifyWatcher::has_pending_cookies(self)
+    }
+
+    fn take_watch_limit_hit(&mut self) -> bool {
+        LinuxInotifyWatcher::take_watch_limit_hit(self)
+    }
+
+    fn reconcile_watches(&mut self) {
+        LinuxInotifyWatcher::reconcile_watches(self)
     }
 }
 

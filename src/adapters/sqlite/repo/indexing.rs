@@ -22,6 +22,12 @@ const INDEXED_TABLES: &[&str] = &[
     "model_jobs",
 ];
 
+/// Match a path itself or any descendant of it. Indexed paths keep the native
+/// separator, so both `/` (Unix) and `\` (Windows) are accepted here.
+fn path_or_descendants(column: &str, param: &str) -> String {
+    format!("{column} = {param} OR {column} LIKE {param} || '/%' OR {column} LIKE {param} || '\\%'")
+}
+
 impl SqliteIndexRepository {
     fn rebuild_sparse_index(&self, conn: &mut Connection) -> Result<()> {
         let total_docs: usize =
@@ -497,16 +503,15 @@ impl SqliteIndexRepository {
         let mut affected = 0usize;
         if is_dir {
             let prefix_start = (old_path.chars().count() + 1) as i64;
+            let old_matches = path_or_descendants("path", "?3");
+            let new_matches = path_or_descendants("path", "?1");
             for tbl in INDEXED_TABLES {
                 tx.execute(
-                    &format!("DELETE FROM {tbl} WHERE path = ?1 OR path LIKE ?1 || '/%'"),
+                    &format!("DELETE FROM {tbl} WHERE {new_matches}"),
                     params![new_path],
                 )?;
                 let n = tx.execute(
-                    &format!(
-                        "UPDATE {tbl} SET path = ?1 || substr(path, ?2)
-                         WHERE path = ?3 OR path LIKE ?3 || '/%'"
-                    ),
+                    &format!("UPDATE {tbl} SET path = ?1 || substr(path, ?2) WHERE {old_matches}"),
                     params![new_path, prefix_start, old_path],
                 )?;
                 if *tbl == "files" {
@@ -545,8 +550,9 @@ impl SqliteIndexRepository {
         let mut deleted = 0usize;
         for tbl in INDEXED_TABLES {
             let n = if is_dir {
+                let matches = path_or_descendants("path", "?1");
                 tx.execute(
-                    &format!("DELETE FROM {tbl} WHERE path = ?1 OR path LIKE ?1 || '/%'"),
+                    &format!("DELETE FROM {tbl} WHERE {matches}"),
                     params![target],
                 )?
             } else {
@@ -653,5 +659,42 @@ impl SqliteIndexRepository {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_matching(conn: &Connection, target: &str) -> i64 {
+        let matches = path_or_descendants("path", "?1");
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM t WHERE {matches}"),
+            params![target],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn descendant_matching_accepts_both_separators() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (path TEXT);
+             INSERT INTO t VALUES
+                ('C:\\notes'),
+                ('C:\\notes\\a.md'),
+                ('C:\\notes\\sub\\b.md'),
+                ('C:\\notes2\\c.md'),
+                ('/home/me/notes'),
+                ('/home/me/notes/a.md'),
+                ('/home/me/notes2/c.md');",
+        )
+        .unwrap();
+
+        assert_eq!(count_matching(&conn, "C:\\notes"), 3);
+        assert_eq!(count_matching(&conn, "C:\\notes\\sub"), 1);
+        assert_eq!(count_matching(&conn, "/home/me/notes"), 2);
+        assert_eq!(count_matching(&conn, "C:\\missing"), 0);
     }
 }

@@ -406,8 +406,14 @@ fn push_break(out: &mut String, newline: bool) {
     }
 }
 
-fn append_collapsed_text(src: &str, out: &mut String, chars: &mut usize, ensure_leading_space: bool) {
-    let mut pending_space = ensure_leading_space && !out.is_empty() && !out.ends_with(char::is_whitespace);
+fn append_collapsed_text(
+    src: &str,
+    out: &mut String,
+    chars: &mut usize,
+    ensure_leading_space: bool,
+) {
+    let mut pending_space =
+        ensure_leading_space && !out.is_empty() && !out.ends_with(char::is_whitespace);
     for ch in src.chars() {
         if *chars >= MAX_TEXT_CHARS {
             break;
@@ -431,7 +437,11 @@ fn append_collapsed_text(src: &str, out: &mut String, chars: &mut usize, ensure_
     }
     // Preserve trailing space inside inline runs (e.g. `<w:t xml:space="preserve">Hello </w:t>`)
     // so adjacent runs don't glue separate words together, while non-space runs stay contiguous.
-    if pending_space && *chars < MAX_TEXT_CHARS && !out.is_empty() && !out.ends_with(char::is_whitespace) {
+    if pending_space
+        && *chars < MAX_TEXT_CHARS
+        && !out.is_empty()
+        && !out.ends_with(char::is_whitespace)
+    {
         out.push(' ');
         *chars += 1;
     }
@@ -462,7 +472,12 @@ fn strip_inline_html(raw: &str) -> String {
 /// Parse XML/XHTML bytes and append human-readable text with accurate block/paragraph
 /// spacing while preserving intra-word XML runs (e.g. split `<w:t>` / `<a:t>` / `<span>`)
 /// and skipping `<script>`, `<style>`, `<head>`, and Office non-body noise.
-fn append_structured_xml_text(xml_bytes: &[u8], is_xhtml: bool, out: &mut String, chars: &mut usize) {
+fn append_structured_xml_text(
+    xml_bytes: &[u8],
+    is_xhtml: bool,
+    out: &mut String,
+    chars: &mut usize,
+) {
     let xml_str = String::from_utf8_lossy(xml_bytes);
     let mut reader = Reader::from_str(&xml_str);
     reader.config_mut().trim_text(false);
@@ -596,7 +611,12 @@ fn append_odf_meta_text(xml_bytes: &[u8], out: &mut String, chars: &mut usize) {
                 let local = local_xml_name(name.as_ref());
                 if matches!(
                     local,
-                    b"title" | b"subject" | b"description" | b"keyword" | b"creator" | b"initial-creator"
+                    b"title"
+                        | b"subject"
+                        | b"description"
+                        | b"keyword"
+                        | b"creator"
+                        | b"initial-creator"
                 ) {
                     in_meta = true;
                 }
@@ -875,7 +895,11 @@ fn parse_epub_package(zip: &mut ResilientZip, total_bytes: &mut u64) -> EpubPack
                 if let Some((href, mt)) = manifest.get(&cid) {
                     if mt.starts_with("image/")
                         || matches!(
-                            Path::new(href).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+                            Path::new(href)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .as_deref(),
                             Some("jpg" | "jpeg" | "png" | "webp" | "gif")
                         )
                     {
@@ -1047,22 +1071,26 @@ fn extract_archive_document_text(path: &Path, ext: &str) -> String {
     member_names.sort_by(|a, b| {
         let a_low = a.to_ascii_lowercase();
         let b_low = b.to_ascii_lowercase();
-        let a_prio =
-            if a_low == "word/document.xml" || a_low == "meta.xml" || a_low == "xl/sharedstrings.xml" {
-                0
-            } else if a_low.starts_with("ppt/slides/") {
-                1
-            } else {
-                2
-            };
-        let b_prio =
-            if b_low == "word/document.xml" || b_low == "meta.xml" || b_low == "xl/sharedstrings.xml" {
-                0
-            } else if b_low.starts_with("ppt/slides/") {
-                1
-            } else {
-                2
-            };
+        let a_prio = if a_low == "word/document.xml"
+            || a_low == "meta.xml"
+            || a_low == "xl/sharedstrings.xml"
+        {
+            0
+        } else if a_low.starts_with("ppt/slides/") {
+            1
+        } else {
+            2
+        };
+        let b_prio = if b_low == "word/document.xml"
+            || b_low == "meta.xml"
+            || b_low == "xl/sharedstrings.xml"
+        {
+            0
+        } else if b_low.starts_with("ppt/slides/") {
+            1
+        } else {
+            2
+        };
         a_prio
             .cmp(&b_prio)
             .then_with(|| extract_numeric_suffix(a).cmp(&extract_numeric_suffix(b)))
@@ -1304,7 +1332,11 @@ pub fn render_note_page_for_ocr_temp(path: &Path, page_no: i64, binary: &str) ->
 
 /// Fast-path: `.scrvn` files are ZIP archives with `thumbnail.png` and `thumbnail_dark.png`
 /// embedded at the archive root. Extract the matching theme thumbnail directly in <1ms.
-fn extract_scrvn_embedded_thumbnail(path: &Path, preview_root: &Path, digest: &str) -> Option<String> {
+fn extract_scrvn_embedded_thumbnail(
+    path: &Path,
+    preview_root: &Path,
+    digest: &str,
+) -> Option<String> {
     let ext = path.extension().and_then(|e| e.to_str())?;
     if !ext.eq_ignore_ascii_case("scrvn") {
         return None;
@@ -1326,7 +1358,11 @@ fn extract_scrvn_embedded_thumbnail(path: &Path, preview_root: &Path, digest: &s
         .join("note-pages")
         .join(format!("{key}-{}", &digest[..12]));
     std::fs::create_dir_all(&dir).ok()?;
-    let suffix = if prefer_dark { "thumb-dark.png" } else { "thumb-light.png" };
+    let suffix = if prefer_dark {
+        "thumb-dark.png"
+    } else {
+        "thumb-light.png"
+    };
     let output = dir.join(suffix);
     if output.is_file() {
         return Some(output.to_string_lossy().to_string());
@@ -1453,7 +1489,12 @@ pub fn render_epub_cover(path: &Path, preview_root: &Path) -> Option<String> {
     let pkg = parse_epub_package(&mut zip, &mut total);
     let cover_rel = pkg.cover_path?;
     let mut img_total = 0u64;
-    let bytes = zip.read_member(&cover_rel, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_BYTES, &mut img_total)?;
+    let bytes = zip.read_member(
+        &cover_rel,
+        MAX_THUMBNAIL_BYTES,
+        MAX_THUMBNAIL_BYTES,
+        &mut img_total,
+    )?;
     if bytes.len() < 64 {
         return None;
     }
@@ -1499,7 +1540,9 @@ pub fn render_office_thumbnail(path: &Path, preview_root: &Path) -> Option<Strin
     })?;
     let mut total = 0u64;
     for cand in CANDIDATES {
-        if let Some(bytes) = zip.read_member(cand, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_BYTES, &mut total) {
+        if let Some(bytes) =
+            zip.read_member(cand, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_BYTES, &mut total)
+        {
             if bytes.len() > 64 {
                 let ext = Path::new(cand)
                     .extension()
@@ -1631,7 +1674,8 @@ mod tests {
             zip.start_file(name, opts).unwrap();
             zip.write_all(body).unwrap();
         }
-        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("OEBPS/trailing.bin", stored).unwrap();
         zip.write_all(&[0xAAu8; 2048]).unwrap();
         zip.finish().unwrap();
@@ -1687,8 +1731,14 @@ mod tests {
         make_zip(
             &tmp_pptx,
             &[
-                ("ppt/slides/slide2.xml", b"<p:sld><a:p><a:t>Second Slide</a:t></a:p></p:sld>"),
-                ("ppt/slides/slide1.xml", b"<p:sld><a:p><a:t>First Slide</a:t></a:p></p:sld>"),
+                (
+                    "ppt/slides/slide2.xml",
+                    b"<p:sld><a:p><a:t>Second Slide</a:t></a:p></p:sld>",
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    b"<p:sld><a:p><a:t>First Slide</a:t></a:p></p:sld>",
+                ),
             ],
         );
         let pptx_txt = extract_archive_document_text(&tmp_pptx, "pptx");
@@ -1710,8 +1760,14 @@ mod tests {
         );
         let xlsx_txt = extract_archive_document_text(&tmp_xlsx, "xlsx");
         let _ = std::fs::remove_file(&tmp_xlsx);
-        assert!(xlsx_txt.contains("Entropy") && xlsx_txt.contains("Carnot"), "got: {xlsx_txt}");
-        assert!(!xlsx_txt.contains("998877"), "shared-string index leaked: {xlsx_txt}");
+        assert!(
+            xlsx_txt.contains("Entropy") && xlsx_txt.contains("Carnot"),
+            "got: {xlsx_txt}"
+        );
+        assert!(
+            !xlsx_txt.contains("998877"),
+            "shared-string index leaked: {xlsx_txt}"
+        );
     }
 
     #[test]

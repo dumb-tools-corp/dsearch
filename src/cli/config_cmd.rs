@@ -44,7 +44,7 @@ fn parse_list(value: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<()> {
+pub(crate) fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<()> {
     macro_rules! number {
         ($ty:ty) => {
             value.parse::<$ty>().map_err(|_| {
@@ -53,8 +53,22 @@ fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<(
         };
     }
     match key {
-        "paths.state_dir" => settings.paths.state_dir = Some(PathBuf::from(value)),
-        "paths.models_dir" => settings.paths.models_dir = Some(PathBuf::from(value)),
+        "paths.state_dir" => {
+            let value = value.trim();
+            settings.paths.state_dir = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        "paths.models_dir" => {
+            let value = value.trim();
+            settings.paths.models_dir = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
         "paths.roots" => {
             settings.paths.roots = parse_list(value)?.into_iter().map(PathBuf::from).collect()
         }
@@ -62,6 +76,9 @@ fn set_value(settings: &mut DsearchSettings, key: &str, value: &str) -> Result<(
         "search.include_hidden" => settings.search.include_hidden = parse_bool(value)?,
         "search.scan_max_depth" => settings.search.scan_max_depth = number!(usize),
         "search.scan_max_results" => settings.search.scan_max_results = number!(usize),
+        "search.skip_cloud_placeholders" => {
+            settings.search.skip_cloud_placeholders = parse_bool(value)?
+        }
         "search.excluded_directories" => settings.search.excluded_directories = parse_list(value)?,
         "search.excluded_extensions" => settings.search.excluded_extensions = parse_list(value)?,
         "indexing.embeddings_enabled" => settings.indexing.embeddings_enabled = parse_bool(value)?,

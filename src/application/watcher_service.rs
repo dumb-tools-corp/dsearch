@@ -1,11 +1,13 @@
-use crate::adapters::fs::inotify::{FsChangeEvent, LinuxInotifyWatcher};
 use crate::application::resources::{
     apply_background_priority, emit_daemon_event, unix_now, write_daemon_state, DaemonRuntimeState,
 };
 use crate::application::sync_service::{rewrite_compat_from_db, trim_process_heap, SyncService};
 use crate::config::AppConfig;
 use crate::error::Result;
+use crate::ipc;
 use crate::ports::repository::IndexRepository;
+use crate::ports::watcher::{FsChangeEvent, FsWatcher};
+use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -17,7 +19,7 @@ pub struct WatcherService<'a> {
     cfg: &'a AppConfig,
     repo: &'a dyn IndexRepository,
     sync_service: &'a SyncService<'a>,
-    watcher: &'a mut LinuxInotifyWatcher,
+    watcher: &'a mut dyn FsWatcher,
     spawn_images: bool,
 }
 
@@ -26,7 +28,7 @@ impl<'a> WatcherService<'a> {
         cfg: &'a AppConfig,
         repo: &'a dyn IndexRepository,
         sync_service: &'a SyncService<'a>,
-        watcher: &'a mut LinuxInotifyWatcher,
+        watcher: &'a mut dyn FsWatcher,
         spawn_images: bool,
     ) -> Self {
         Self {
@@ -49,28 +51,40 @@ impl<'a> WatcherService<'a> {
         let _ = fs::write(&self.cfg.daemon_pid_path, pid.to_string());
 
         let mut models_unloaded_total: u64 = 0;
+        let snapshot = ipc::new_snapshot();
+        let snapshot_for_state = Arc::clone(&snapshot);
         let write_state = |unloaded: u64| {
             let guard = self.sync_service.heavy_ml_guard();
-            write_daemon_state(
-                &self.cfg.daemon_state_path,
-                &DaemonRuntimeState {
-                    pid,
-                    started_at,
-                    last_heartbeat: unix_now(),
-                    paused: guard.paused,
-                    pause_reason: guard.reason,
-                    active_workers: self.sync_service.active_workers(),
-                    max_workers: self.cfg.settings.resources.max_workers,
-                    model_idle_timeout_seconds: self
-                        .cfg
-                        .settings
-                        .resources
-                        .model_idle_timeout_seconds,
-                    models_unloaded_total: unloaded,
-                },
-            );
+            let state = DaemonRuntimeState {
+                pid,
+                started_at,
+                last_heartbeat: unix_now(),
+                paused: guard.paused,
+                pause_reason: guard.reason.clone(),
+                active_workers: self.sync_service.active_workers(),
+                max_workers: self.cfg.settings.resources.max_workers,
+                model_idle_timeout_seconds: self.cfg.settings.resources.model_idle_timeout_seconds,
+                models_unloaded_total: unloaded,
+            };
+            write_daemon_state(&self.cfg.daemon_state_path, &state);
+            if let Ok(mut slot) = snapshot_for_state.lock() {
+                *slot = json!({ "state": state, "guard": guard });
+            }
         };
         write_state(models_unloaded_total);
+
+        // Serve the same snapshot over the local status channel so frontends
+        // can read fresh queue/heartbeat state without polling files.
+        let ipc_shutdown = Arc::new(AtomicBool::new(false));
+        {
+            let state_dir = self.cfg.state_dir.clone();
+            let snapshot = Arc::clone(&snapshot);
+            let shutdown = Arc::clone(&ipc_shutdown);
+            std::thread::Builder::new()
+                .name("dsearch-status-ipc".into())
+                .spawn(move || ipc::serve_status(state_dir, snapshot, shutdown))
+                .ok();
+        }
 
         // Initial startup sync ensures DB & inode_map match disk without
         // hashing every unchanged file on disk.
@@ -190,6 +204,9 @@ impl<'a> WatcherService<'a> {
             }
         }
 
+        ipc_shutdown.store(true, Ordering::SeqCst);
+        // Unblock the server if it is waiting for a client.
+        ipc::wake(&self.cfg.state_dir);
         let _ = fs::remove_file(&self.cfg.daemon_pid_path);
         Ok(())
     }

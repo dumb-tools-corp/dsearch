@@ -10,6 +10,18 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    name: Windows compile and test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile
+        run: cargo check --all-targets
+      - name: Test
+        run: cargo test --all-targets
+
   check:
     name: Format and compile
     runs-on: ubuntu-latest

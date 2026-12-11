@@ -50,6 +50,9 @@ pub struct SearchConfig {
     pub include_hidden: bool,
     pub scan_max_depth: usize,
     pub scan_max_results: usize,
+    /// Skip dehydrated cloud files (OneDrive/Dropbox placeholders) so indexing
+    /// does not download them. No effect on platforms without cloud attributes.
+    pub skip_cloud_placeholders: bool,
     pub excluded_directories: Vec<String>,
     pub excluded_extensions: Vec<String>,
 }
@@ -210,6 +213,20 @@ fn expand_home(path: &Path, home: &Path) -> PathBuf {
     }
 }
 
+fn default_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(env::temp_dir)
+}
+
+pub fn default_config_path(home: &Path) -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| home.join(".config"))
+        .join("dsearch/config.toml")
+}
+
+fn local_data_dir(home: &Path) -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share"))
+}
+
 fn default_roots(home: &Path) -> Vec<PathBuf> {
     ["Documents", "Downloads", "Pictures", "Videos", "Projects"]
         .iter()
@@ -219,9 +236,7 @@ fn default_roots(home: &Path) -> Vec<PathBuf> {
 
 impl Default for DsearchSettings {
     fn default() -> Self {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         Self {
             paths: PathsConfig {
                 state_dir: None,
@@ -241,9 +256,7 @@ impl Default for DsearchSettings {
 
 impl Default for PathsConfig {
     fn default() -> Self {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         Self {
             state_dir: None,
             models_dir: None,
@@ -258,6 +271,7 @@ impl Default for SearchConfig {
             include_hidden: false,
             scan_max_depth: 6,
             scan_max_results: 5000,
+            skip_cloud_placeholders: true,
             excluded_directories: vec![
                 ".git",
                 "node_modules",
@@ -294,8 +308,11 @@ impl Default for IndexingConfig {
 }
 impl Default for PdfIndexingConfig {
     fn default() -> Self {
+        // PDF extraction needs Poppler, which is not part of a stock Windows
+        // install. Keep it opt-in there; an explicit `enabled = true` still
+        // produces an actionable dependency error from `doctor`.
         Self {
-            enabled: true,
+            enabled: cfg!(not(target_os = "windows")),
             ocr_scanned_pages: true,
             page_limit: 500,
         }
@@ -303,8 +320,9 @@ impl Default for PdfIndexingConfig {
 }
 impl Default for NotesIndexingConfig {
     fn default() -> Self {
+        // `scrvn2write` is not available out of the box on Windows.
         Self {
-            enabled: true,
+            enabled: cfg!(not(target_os = "windows")),
             ocr_pages: true,
             page_limit: 200,
             binary: "scrvn2write".into(),
@@ -431,18 +449,17 @@ impl Default for ConversationConfig {
 
 impl AppConfig {
     pub fn load() -> std::result::Result<Self, String> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = default_home();
         let config_path = env::var_os("DSEARCH_CONFIG")
             .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch/config.toml"))
-            })
-            .unwrap_or_else(|| home.join(".config/dsearch/config.toml"));
+            .unwrap_or_else(|| default_config_path(&home));
+        Self::load_from(config_path)
+    }
 
+    /// Load configuration from an explicit path. Desktop frontends use this so
+    /// they can point at a specific config file without touching the environment.
+    pub fn load_from(config_path: PathBuf) -> std::result::Result<Self, String> {
+        let home = default_home();
         let mut settings = if config_path.is_file() {
             let raw = fs::read_to_string(&config_path)
                 .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
@@ -564,23 +581,17 @@ impl AppConfig {
             .state_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .or_else(|| {
-                env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch"))
-            })
-            .unwrap_or_else(|| home.join(".local/state/dsearch"));
+            .unwrap_or_else(|| {
+                dirs::state_dir()
+                    .unwrap_or_else(|| local_data_dir(&home).join("state"))
+                    .join("dsearch")
+            });
         let models_dir = settings
             .paths
             .models_dir
             .as_deref()
             .map(|path| expand_home(path, &home))
-            .or_else(|| {
-                env::var_os("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("dsearch/models"))
-            })
-            .unwrap_or_else(|| home.join(".local/share/dsearch/models"));
+            .unwrap_or_else(|| local_data_dir(&home).join("dsearch/models"));
 
         Ok(Self {
             config_path,
@@ -676,7 +687,7 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
         }
     };
     let candidate = PathBuf::from(trimmed);
-    if trimmed.contains('/') {
+    if trimmed.contains('/') || trimmed.contains('\\') {
         return is_exec(&candidate).then_some(candidate);
     }
     if let Some(paths) = env::var_os("PATH") {
@@ -685,9 +696,15 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
             if is_exec(&full) {
                 return Some(full);
             }
+            if cfg!(windows) {
+                let exe = dir.join(format!("{trimmed}.exe"));
+                if is_exec(&exe) {
+                    return Some(exe);
+                }
+            }
         }
     }
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = dirs::home_dir() {
         let local = home.join(".local/bin").join(trimmed);
         if is_exec(&local) {
             return Some(local);
@@ -702,10 +719,16 @@ mod tests {
 
     #[test]
     fn partial_toml_preserves_unmentioned_defaults() {
-        let settings: DsearchSettings =
-            toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
+        let settings: DsearchSettings = toml::from_str("[search]\ndefault_limit = 35\n").unwrap();
         assert_eq!(settings.search.default_limit, 35);
-        assert!(settings.indexing.pdf.enabled);
+        assert_eq!(
+            settings.indexing.pdf.enabled,
+            cfg!(not(target_os = "windows"))
+        );
+        assert_eq!(
+            settings.indexing.notes.enabled,
+            cfg!(not(target_os = "windows"))
+        );
         assert!(settings.indexing.pdf.ocr_scanned_pages);
         assert!(settings.indexing.images.enabled);
         assert!(settings.indexing.images.ocr);
@@ -734,7 +757,10 @@ mod tests {
     #[test]
     fn notes_and_documents_config_defaults_and_dependency_guard() {
         let mut settings = DsearchSettings::default();
-        assert!(settings.indexing.notes.enabled);
+        assert_eq!(
+            settings.indexing.notes.enabled,
+            cfg!(not(target_os = "windows"))
+        );
         assert!(settings.indexing.notes.ocr_pages);
         assert_eq!(settings.indexing.notes.binary, "scrvn2write");
         assert!(settings.indexing.notes.matches_extension("scrvn"));

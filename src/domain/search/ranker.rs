@@ -189,21 +189,25 @@ pub fn inspect_passage_and_phrase(
     existing_snippet: &str,
 ) -> (bool, String) {
     let body_slice: String = body.chars().take(35_000).collect();
-    let hay = format!("{title}\n{body_slice}");
-    let collapsed_orig = collapse_whitespace(&hay);
-    let norm_hay = collapsed_orig.to_ascii_lowercase();
+    let collapsed_body = collapse_whitespace(&body_slice);
+    let norm_body = collapsed_body.to_ascii_lowercase();
+    let norm_title = collapse_whitespace(title).to_ascii_lowercase();
 
-    let phrase_hit = raw_query_norm.chars().count() >= 6 && norm_hay.contains(raw_query_norm);
+    // The title is rendered separately by callers, so phrase detection may use
+    // it but snippet extraction must stay inside the body. Otherwise a match at
+    // the start of the body pulls the filename into every snippet.
+    let phrase_hit = raw_query_norm.chars().count() >= 6
+        && (norm_body.contains(raw_query_norm) || norm_title.contains(raw_query_norm));
 
     if !existing_snippet.is_empty() && !phrase_hit {
         return (false, existing_snippet.to_string());
     }
 
     if phrase_hit {
-        if let Some(byte_idx) = norm_hay.find(raw_query_norm) {
-            let char_idx = norm_hay[..byte_idx].chars().count();
+        if let Some(byte_idx) = norm_body.find(raw_query_norm) {
+            let char_idx = norm_body[..byte_idx].chars().count();
             let q_len = raw_query_norm.chars().count();
-            let chars: Vec<char> = collapsed_orig.chars().collect();
+            let chars: Vec<char> = collapsed_body.chars().collect();
             let start = char_idx.saturating_sub(24);
             let end = (char_idx + q_len + 56).min(chars.len());
             let mut snippet: String = chars[start..end].iter().collect();
@@ -215,6 +219,10 @@ pub fn inspect_passage_and_phrase(
                 snippet.push('…');
             }
             return (true, snippet);
+        }
+        // Phrase only appears in the filename; keep the existing body snippet.
+        if !existing_snippet.is_empty() {
+            return (true, existing_snippet.to_string());
         }
     }
 
@@ -257,7 +265,11 @@ pub fn inspect_passage_and_phrase(
                         .iter()
                         .map(|lt| fuzzy_token_similarity(qt, lt))
                         .fold(0.0_f64, f64::max);
-                    if sim >= thresh { sim } else { 0.0 }
+                    if sim >= thresh {
+                        sim
+                    } else {
+                        0.0
+                    }
                 })
                 .sum();
             if score > best_fuzzy {
@@ -397,18 +409,67 @@ mod tests {
     }
 
     #[test]
+    fn snippet_does_not_repeat_the_filename() {
+        let (phrase_hit, snippet) = inspect_passage_and_phrase(
+            "thermodynamics.md",
+            "Entropy and the second law. Heat flows spontaneously from hot to cold.",
+            "entropy",
+            &["entropy".to_string()],
+            "",
+        );
+        assert!(phrase_hit);
+        assert!(
+            !snippet.contains("thermodynamics.md"),
+            "snippet leaked the filename: {snippet}"
+        );
+        assert!(snippet.contains("Entropy"), "snippet was: {snippet}");
+    }
+
+    #[test]
+    fn title_only_match_does_not_leak_into_snippet() {
+        let (phrase_hit, snippet) = inspect_passage_and_phrase(
+            "kelsier.md",
+            "A crew plans a heist against the empire.",
+            "kelsier",
+            &["kelsier".to_string()],
+            "",
+        );
+        assert!(phrase_hit);
+        assert!(
+            !snippet.contains("kelsier.md"),
+            "snippet leaked the filename: {snippet}"
+        );
+    }
+
+    #[test]
     fn best_pdf_page_falls_back_to_fuzzy_handwriting_ocr_matches() {
         let pages = vec![
-            (1, "Cover sheet for physics lecture".to_string(), String::new()),
-            (2, "Definition of Entopy and spontaneous heat flow".to_string(), String::new()),
-            (3, "Double Integrelk in polor coordinates".to_string(), String::new()),
+            (
+                1,
+                "Cover sheet for physics lecture".to_string(),
+                String::new(),
+            ),
+            (
+                2,
+                "Definition of Entopy and spontaneous heat flow".to_string(),
+                String::new(),
+            ),
+            (
+                3,
+                "Double Integrelk in polor coordinates".to_string(),
+                String::new(),
+            ),
         ];
         assert_eq!(
             best_pdf_page(&pages, "entropy", &["entropy".into()]),
             Some(1)
         );
         assert_eq!(
-            best_pdf_page(&pages, "polar integral", &["polar".into(), "integral".into()]),
+            best_pdf_page(
+                &pages,
+                "polar integral",
+                &["polar".into(), "integral".into()]
+            ),
             Some(2)
         );
     }

@@ -3,7 +3,7 @@ use crate::adapters::sqlite::knowledge::KnowledgeStore;
 use crate::adapters::sqlite::repo::SqliteIndexRepository;
 use crate::config::AppConfig;
 use crate::domain::document::SearchHit;
-use crate::domain::search::filters::ParsedQuery;
+use crate::domain::search::filters::{mtime_seconds, ParsedQuery};
 use crate::domain::search::ranker::{format_score_explanation, round2, round3, ScoreBreakdown};
 use crate::error::Result;
 use crate::ports::extractor::EmbeddingProvider;
@@ -158,7 +158,9 @@ impl<'a> QueryService<'a> {
                 return Ok(Vec::new());
             }
             let mut recent = self.repo.list_recent_files(fetch_limit.max(200))?;
-            recent.retain(|hit| parsed.matches_file(&hit.path, &hit.source, hit.mtime));
+            recent.retain(|hit| {
+                parsed.matches_file(&hit.path, &hit.source, hit.mtime.map(mtime_seconds))
+            });
             recent.truncate(target_limit);
             return Ok(recent);
         }
@@ -205,7 +207,9 @@ impl<'a> QueryService<'a> {
         };
 
         if has_filters {
-            hits.retain(|hit| parsed.matches_file(&hit.path, &hit.source, hit.mtime));
+            hits.retain(|hit| {
+                parsed.matches_file(&hit.path, &hit.source, hit.mtime.map(mtime_seconds))
+            });
         }
         hits.truncate(target_limit);
         Ok(hits)
@@ -295,12 +299,14 @@ pub fn unified_search(
                     || crate::adapters::fs::text_extract::is_note_document_path(p)
                     || crate::adapters::fs::text_extract::is_office_document_path(p)
                 {
-                    if let Some(preview) = crate::adapters::fs::text_extract::render_document_preview(
-                        p,
-                        hit.page,
-                        &cfg.state_dir,
-                        note_bin,
-                    ) {
+                    if let Some(preview) =
+                        crate::adapters::fs::text_extract::render_document_preview(
+                            p,
+                            hit.page,
+                            &cfg.state_dir,
+                            note_bin,
+                        )
+                    {
                         hit.preview = preview;
                     }
                 }
@@ -323,7 +329,7 @@ pub fn unified_search(
                 url: None,
                 page: hit.page,
                 line: hit.line,
-                updated_at: hit.mtime,
+                updated_at: hit.mtime.map(mtime_seconds),
                 size: hit.size,
                 is_dir: hit.is_dir,
                 preview: hit.preview,
