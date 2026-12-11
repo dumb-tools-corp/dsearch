@@ -204,7 +204,7 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::Ordering;
 
