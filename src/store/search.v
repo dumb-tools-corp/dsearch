@@ -70,7 +70,7 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 	}
 	lim := if limit > 0 { limit } else { 1 }
 	// Strict similarity floor so unrelated queries return zero matches instead of noise.
-	min_sim := if modality == 'clip' { f32(0.25) } else { f32(0.35) }
+	min_sim := if modality == 'clip' { f32(0.30) } else { f32(0.38) }
 	mut raw := []C.DsearchVecHitC{len: lim, init: C.DsearchVecHitC{
 		path:    unsafe { nil }
 		snippet: unsafe { nil }

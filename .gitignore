@@ -3,6 +3,7 @@
 cpp/*.o
 cpp/*.a
 third_party/
+.dsearch.v3cc.*/
 *.tmp
 
 # Environment / local secrets

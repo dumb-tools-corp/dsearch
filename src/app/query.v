@@ -172,7 +172,7 @@ pub fn reciprocal_rank_fusion(channels [][]domain.SearchHit, limit int) []domain
 		has_lex := h.fts > 0.0 || h.phrase || (h.has_explain && h.explain.filename_bonus > 0.0)
 		if !has_lex {
 			is_clip := h.has_explain && 'vector:clip' in h.explain.channels
-			floor := if is_clip { 0.25 } else { 0.36 }
+			floor := if is_clip { 0.30 } else { 0.38 }
 			vec_sim := if h.has_explain { math.max(h.vec, h.explain.dense_vector_sim) } else { h.vec }
 			if vec_sim < floor {
 				continue
