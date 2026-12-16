@@ -19,7 +19,27 @@ pub fn (r &SqliteIndexRepository) has_any_embeddings(model_id string, modality s
 	return rows.len > 0
 }
 
+@[manualfree]
 pub fn (r &SqliteIndexRepository) load_embedded_paths(model_id string, modality string) !map[string]bool {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c'SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2')
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			C.dsearch_sql_bind_text(st, 1, &char(model_id.str), model_id.len)
+			C.dsearch_sql_bind_text(st, 2, &char(modality.str), modality.len)
+			mut out := map[string]bool{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				p := sql_col_str(st, 0)
+				if p.len > 0 {
+					out[p] = true
+				}
+			}
+			return out
+		}
+	}
 	rows := r.db.exec_param_many('SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2',
 		[model_id, modality])!
 	mut out := map[string]bool{}
@@ -58,6 +78,139 @@ pub fn (r &SqliteIndexRepository) enqueue_model_job(path string, task string) ! 
 	sql db {
 		upsert job into ModelJobRow
 	}!
+}
+
+// Insert a queued job only if no row exists yet for (path, task), preserving
+// attempts/status across retries so failing files reach attempts >= 3.
+pub fn (r &SqliteIndexRepository) ensure_model_job(path string, task string) ! {
+	now := time.now().unix().str()
+	r.db.exec_param_many("INSERT OR IGNORE INTO model_jobs(path, task, status, attempts, updated_at) VALUES(?1, ?2, 'queued', 0, CAST(?3 AS INTEGER))",
+		[path, task, now])!
+}
+
+pub fn (r &SqliteIndexRepository) delete_model_job(path string, task string) ! {
+	r.db.exec_param_many('DELETE FROM model_jobs WHERE path = ?1 AND task = ?2', [path, task])!
+}
+
+@[manualfree]
+pub fn (r &SqliteIndexRepository) load_pending_job_paths(task string) !map[string]bool {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c"SELECT path FROM model_jobs WHERE task = ?1 AND status IN ('queued', 'processing') AND attempts < 3")
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			C.dsearch_sql_bind_text(st, 1, &char(task.str), task.len)
+			mut out := map[string]bool{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				p := sql_col_str(st, 0)
+				if p.len > 0 {
+					out[p] = true
+				}
+			}
+			return out
+		}
+	}
+	rows := r.db.exec_param("SELECT path FROM model_jobs WHERE task = ?1 AND status IN ('queued', 'processing') AND attempts < 3",
+		task)!
+	mut out := map[string]bool{}
+	for row in rows {
+		if row.vals.len > 0 {
+			out[row.vals[0]] = true
+		}
+	}
+	return out
+}
+
+@[manualfree]
+pub fn (r &SqliteIndexRepository) load_failed_job_paths(task string) !map[string]bool {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c"SELECT path FROM model_jobs WHERE task = ?1 AND (status = 'failed' OR attempts >= 3)")
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			C.dsearch_sql_bind_text(st, 1, &char(task.str), task.len)
+			mut out := map[string]bool{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				p := sql_col_str(st, 0)
+				if p.len > 0 {
+					out[p] = true
+				}
+			}
+			return out
+		}
+	}
+	rows := r.db.exec_param("SELECT path FROM model_jobs WHERE task = ?1 AND (status = 'failed' OR attempts >= 3)",
+		task)!
+	mut out := map[string]bool{}
+	for row in rows {
+		if row.vals.len > 0 {
+			out[row.vals[0]] = true
+		}
+	}
+	return out
+}
+
+@[manualfree]
+pub fn (r &SqliteIndexRepository) load_all_queued_job_paths() ![]string {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c"SELECT DISTINCT path FROM model_jobs WHERE status IN ('queued', 'processing')")
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			mut out := []string{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				p := sql_col_str(st, 0)
+				if p.len > 0 {
+					out << p
+				}
+			}
+			return out
+		}
+	}
+	rows := r.db.exec("SELECT DISTINCT path FROM model_jobs WHERE status IN ('queued', 'processing')")!
+	mut out := []string{cap: rows.len}
+	for row in rows {
+		if row.vals.len > 0 {
+			out << row.vals[0]
+		}
+	}
+	return out
+}
+
+pub struct PendingWorkSummary {
+pub:
+	pdf_pending         int
+	image_pending       int
+	text_embed_pending  int
+	image_embed_pending int
+}
+
+pub fn (p PendingWorkSummary) total() int {
+	return p.pdf_pending + p.image_pending + p.text_embed_pending + p.image_embed_pending
+}
+
+// Lightweight one-shot queue inspection for the thin daemon: opens SQLite via C API,
+// runs count queries with zero V allocations, and closes immediately.
+@[manualfree]
+pub fn query_pending_work(db_path string, text_model_id string) PendingWorkSummary {
+	if !os.is_file(db_path) {
+		return PendingWorkSummary{}
+	}
+	mut pdf_p, mut img_p, mut text_e, mut img_e := 0, 0, 0, 0
+	C.dsearch_sql_pending_counts(&char(db_path.str), &char(text_model_id.str), &pdf_p, &img_p,
+		&text_e, &img_e)
+	return PendingWorkSummary{
+		pdf_pending:         pdf_p
+		image_pending:       img_p
+		text_embed_pending:  text_e
+		image_embed_pending: img_e
+	}
 }
 
 pub fn (r &SqliteIndexRepository) claim_model_job(path string, task string) !bool {

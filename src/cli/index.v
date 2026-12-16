@@ -57,6 +57,10 @@ pub fn run_sync(cfg &config.AppConfig, args []string) ! {
 	} else {
 		svc.sync('--no-images' !in args)!
 	}
+	if '--quiet' !in args && '--no-images' !in args && '--force' !in args
+		&& summary.pending_images > 0 && !svc.heavy_ml_guard().paused {
+		svc.sync_images(0) or {}
+	}
 	if '--quiet' !in args {
 		println(json2.encode(summary, prettify: true))
 	}

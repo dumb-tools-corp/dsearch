@@ -250,7 +250,7 @@ pub fn render_document_preview(path string, page_no int, preview_root string, no
 	p := if page_no > 0 { page_no } else { 1 }
 	return match domain.file_ext_lower(path) {
 		'pdf' { render_pdf_page(path, p, preview_root) }
-		'scrvn', 'xopp', 'rnote', 'svgz' { render_note_page_with_bin(path, p, preview_root, note_binary) }
+		'scrvn', 'xopp', 'rnote', 'svgz', 'excalidraw' { render_note_page_with_bin(path, p, preview_root, note_binary) }
 		'epub' { render_zip_preview(path, preview_root, true) }
 		'docx', 'pptx', 'xlsx', 'odt', 'ods', 'odp', 'odg', 'odf' { render_zip_preview(path, preview_root, false) }
 		else { none }

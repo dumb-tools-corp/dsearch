@@ -57,7 +57,7 @@ static inline sqlite3* dsearch_vec_open(const char* path) {
         return NULL;
     }
     sqlite3_busy_timeout(db, 5000);
-    sqlite3_exec(db, "PRAGMA mmap_size=268435456; PRAGMA cache_size=-4000;", NULL, NULL, NULL);
+    sqlite3_exec(db, "PRAGMA cache_size=-4000;", NULL, NULL, NULL);
     DsearchVecDb* wrap = (DsearchVecDb*)calloc(1, sizeof(DsearchVecDb));
     wrap->db = db;
     return (sqlite3*)wrap;

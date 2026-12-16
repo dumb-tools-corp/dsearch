@@ -56,55 +56,91 @@ pub:
 	text    string
 }
 
-fn find_break_point(chars []rune, start int, hard_end int) int {
-	min_break := start + (hard_end - start) * 3 / 4
+@[inline]
+fn utf8_floor_boundary(s string, pos int) int {
+	mut p := if pos > s.len { s.len } else if pos < 0 { 0 } else { pos }
+	for p > 0 && p < s.len && (s[p] & 0xc0) == 0x80 {
+		p--
+	}
+	return p
+}
+
+@[inline]
+fn utf8_ceil_boundary(s string, pos int) int {
+	mut p := if pos > s.len { s.len } else if pos < 0 { 0 } else { pos }
+	for p < s.len && (s[p] & 0xc0) == 0x80 {
+		p++
+	}
+	return p
+}
+
+@[inline]
+fn is_ascii_ws(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\n` || b == `\r`
+}
+
+fn find_break_point_bytes(s string, start int, hard_end int) int {
+	min_break := utf8_ceil_boundary(s, start + (hard_end - start) * 3 / 4)
 	for i := hard_end - 1; i > min_break; i-- {
-		if chars[i - 1] == `\n` && chars[i] == `\n` {
+		if s[i - 1] == `\n` && s[i] == `\n` {
 			return i + 1
 		}
 	}
 	for i := hard_end - 1; i >= min_break; i-- {
-		if chars[i] == `\n` {
+		if s[i] == `\n` {
 			return i + 1
 		}
 	}
 	for i := hard_end - 2; i >= min_break; i-- {
-		if chars[i] in [`.`, `?`, `!`] && chars[i + 1] in [` `, `\t`, `\n`, `\r`] {
+		if (s[i] == `.` || s[i] == `?` || s[i] == `!`) && is_ascii_ws(s[i + 1]) {
 			return i + 1
 		}
 	}
 	for i := hard_end - 1; i >= min_break; i-- {
-		if chars[i] in [` `, `\t`, `\n`, `\r`] {
+		if is_ascii_ws(s[i]) {
 			return i
 		}
 	}
 	return hard_end
 }
 
+@[manualfree]
 pub fn split_with_overlap(text string, target_chars int, overlap_chars int, max_chunks int) []string {
 	trimmed := text.trim_space()
 	if trimmed.len == 0 || max_chunks <= 0 {
 		return []string{}
 	}
-	chars := trimmed.runes()
-	if chars.len <= target_chars {
+	if trimmed.len <= target_chars {
 		return [trimmed]
 	}
-	mut out := []string{}
+	est := trimmed.len / (if target_chars > overlap_chars { target_chars - overlap_chars } else { 1 }) + 1
+	init_cap := if est < max_chunks { est } else { max_chunks }
+	mut out := []string{cap: init_cap}
 	mut start := 0
-	for start < chars.len && out.len < max_chunks {
-		hard_end := if start + target_chars < chars.len { start + target_chars } else { chars.len }
-		end := if hard_end == chars.len { hard_end } else { find_break_point(chars, start, hard_end) }
-		piece := chars[start..end].string().trim_space()
+	for start < trimmed.len && out.len < max_chunks {
+		hard_end := if start + target_chars < trimmed.len {
+			utf8_floor_boundary(trimmed, start + target_chars)
+		} else {
+			trimmed.len
+		}
+		end := if hard_end <= start {
+			utf8_ceil_boundary(trimmed, start + 1)
+		} else if hard_end == trimmed.len {
+			hard_end
+		} else {
+			find_break_point_bytes(trimmed, start, hard_end)
+		}
+		piece := trimmed[start..end].trim_space()
 		if piece.len > 0 {
 			out << piece
 		}
-		if end >= chars.len {
+		if end >= trimmed.len {
 			break
 		}
-		next_start := if end > overlap_chars { end - overlap_chars } else { 0 }
+		next_raw := if end > overlap_chars { end - overlap_chars } else { 0 }
+		next_start := utf8_ceil_boundary(trimmed, next_raw)
 		start = if next_start <= start { end } else { next_start }
-		for start < chars.len && chars[start] in [` `, `\t`, `\n`, `\r`] {
+		for start < trimmed.len && is_ascii_ws(trimmed[start]) {
 			start++
 		}
 	}

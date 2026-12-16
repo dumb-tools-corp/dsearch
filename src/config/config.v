@@ -34,8 +34,8 @@ pub mut:
 	enabled    bool     = true
 	ocr_pages  bool     = true
 	page_limit int      = 200
-	binary     string   = 'scrvn2write'
-	extensions []string = ['scrvn', 'xopp', 'rnote', 'svgz']
+	binary     string   = 'rawstroke'
+	extensions []string = ['scrvn', 'xopp', 'rnote', 'svgz', 'excalidraw']
 }
 
 pub fn (n &NotesIndexingConfig) matches_extension(ext string) bool {
@@ -211,7 +211,11 @@ pub fn load_config() !AppConfig {
 	s.indexing.notes.page_limit = clamp(s.indexing.notes.page_limit, 1, 2000)
 	s.indexing.documents.zim_max_pages = clamp(s.indexing.documents.zim_max_pages, 10, 20_000)
 	trimmed_bin := s.indexing.notes.binary.trim_space()
-	s.indexing.notes.binary = if trimmed_bin.len == 0 { 'scrvn2write' } else { expand_home(trimmed_bin, home) }
+	s.indexing.notes.binary = if trimmed_bin.len == 0 { 'rawstroke' } else { expand_home(trimmed_bin, home) }
+	if s.indexing.notes.binary == 'scrvn2write' && resolve_executable('scrvn2write') == none
+		&& resolve_executable('rawstroke') != none {
+		s.indexing.notes.binary = 'rawstroke'
+	}
 	if s.indexing.images.min_file_bytes < 1 {
 		s.indexing.images.min_file_bytes = 1
 	}
@@ -284,7 +288,7 @@ pub fn resolve_executable(bin string) ?string {
 pub fn (cfg &AppConfig) ensure_required_dependencies() ! {
 	mut missing := []string{}
 	if cfg.settings.indexing.notes.enabled && resolve_executable(cfg.settings.indexing.notes.binary) == none {
-		missing << 'scrvn2write (${cfg.settings.indexing.notes.binary}) not found'
+		missing << 'rawstroke (${cfg.settings.indexing.notes.binary}) not found'
 	}
 	if cfg.settings.indexing.pdf.enabled {
 		for bin in ['pdfinfo', 'pdftotext', 'pdftoppm'] {

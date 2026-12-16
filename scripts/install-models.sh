@@ -25,7 +25,7 @@ fetch "$BASE/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.yml" "$M
 fetch "$BASE/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx" "$MODELS_DIR/ppocr/rec/inference.onnx"
 fetch "$BASE/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml" "$MODELS_DIR/ppocr/rec/inference.yml"
 
-# PP-OCRv5 Mobile (~20 MB combined) for higher-accuracy handwritten note OCR (.scrvn/.xopp/.rnote/.svgz).
+# PP-OCRv5 Mobile (~20 MB combined) for higher-accuracy handwritten note OCR (.scrvn/.xopp/.rnote/.svgz/.excalidraw).
 fetch "$BASE/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx" "$MODELS_DIR/ppocr-handwriting/det/inference.onnx"
 fetch "$BASE/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.yml" "$MODELS_DIR/ppocr-handwriting/det/inference.yml"
 fetch "$BASE/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx" "$MODELS_DIR/ppocr-handwriting/rec/inference.onnx"

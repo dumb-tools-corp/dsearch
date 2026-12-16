@@ -94,7 +94,7 @@ pub fn (q &ParsedQuery) matches_file(path string, source string, mtime i64) bool
 		if !q.types.any(match it {
 			'image', 'img', 'images' { source == 'image' || is_image_extension(path) }
 			'doc', 'docs', 'document' { source == 'doc' }
-			'note', 'notes', 'handwriting' { source == 'note' || ext in ['scrvn', 'xopp', 'rnote', 'svgz'] }
+			'note', 'notes', 'handwriting' { source == 'note' || ext in ['scrvn', 'xopp', 'rnote', 'svgz', 'excalidraw'] }
 			'event', 'events', 'calendar', 'cal', 'ics' { source == 'event' || ext in ['ics', 'ical'] }
 			'contact', 'contacts', 'vcard', 'vcf' { source == 'contact' || ext in ['vcf', 'vcard'] }
 			'ebook', 'book', 'books' { ext == 'epub' }

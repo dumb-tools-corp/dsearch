@@ -4,6 +4,8 @@ import os
 import time
 import config
 import fs
+import ml
+import store
 
 // Ultra-thin resident daemon: owns ONLY the inotify fd, debounce/reconcile timers,
 // and runtime heartbeat files. All SQLite, extraction, and ONNX ML run in
@@ -14,6 +16,8 @@ pub mut:
 	watcher      &fs.LinuxInotifyWatcher
 	spawn_images bool
 }
+
+const image_drain_batch_limit = 8
 
 fn spawn_sync_worker(spawn_images bool, fast bool, recover bool) !&os.Process {
 	mut args := ['sync', '--quiet']
@@ -32,6 +36,13 @@ fn spawn_sync_worker(spawn_images bool, fast bool, recover bool) !&os.Process {
 	return proc
 }
 
+fn spawn_image_worker(limit int) !&os.Process {
+	mut proc := os.new_process(os.executable())
+	proc.set_args(['sync', '--quiet', '--images-only', '--limit', '${limit}'])
+	proc.run()
+	return proc
+}
+
 pub fn (mut w WatcherService) serve_forever() ! {
 	os.mkdir_all(w.cfg.state_dir)!
 	pid := u32(os.getpid())
@@ -40,7 +51,7 @@ pub fn (mut w WatcherService) serve_forever() ! {
 	// Start warm Unix-socket query server on a background thread for <15ms hybrid search.
 	query_thread := spawn serve_query_socket(w.cfg)
 
-	write_state := fn [w, pid, started_at] (active int) {
+	write_state := fn [w, pid, started_at] (active int) ResourceGuardStatus {
 		guard := evaluate_heavy_ml_pause(&w.cfg.settings.resources, w.cfg.state_dir)
 		write_daemon_state(w.cfg.daemon_state_path, &DaemonRuntimeState{
 			pid:            pid
@@ -50,17 +61,20 @@ pub fn (mut w WatcherService) serve_forever() ! {
 			pause_reason:   guard.reason
 			active_workers: active
 		})
+		return guard
 	}
-	write_state(0)
+	mut was_paused := write_state(0).paused
 
 	now0 := time.now().unix_milli()
 	mut last_reconcile_ms, mut last_maint_ms := now0, now0
 	debounce_ms := i64(w.cfg.settings.watch.debounce_ms)
 	reconcile_ms := i64(w.cfg.settings.watch.reconcile_interval_seconds) * 1000
 	startup_sync_at_ms := now0 + 4_000
+	mut next_queue_check_ms := startup_sync_at_ms + 2_000
 
 	mut startup_pending, mut has_dirty, mut queued_full, mut notified_limit := true, false, false, false
 	mut last_event_ms := i64(0)
+	mut last_drain_pending := -1
 	mut worker := &os.Process(unsafe { nil })
 	mut worker_running := false
 
@@ -71,18 +85,33 @@ pub fn (mut w WatcherService) serve_forever() ! {
 			emit_daemon_event(w.cfg.state_dir, 'inotify_limit', 'dsearch inotify watch limit hit',
 				'Increase fs.inotify.max_user_watches (run `dsearch doctor`)', 'critical')
 		}
+		now_ms := time.now().unix_milli()
 		if worker_running && worker != unsafe { nil } && !worker.is_alive() {
 			worker.wait()
 			worker.close()
 			worker = unsafe { nil }
 			worker_running = false
-			write_state(0)
+			was_paused = write_state(0).paused
 			trim_process_heap()
+			if last_drain_pending >= 0 {
+				after := store.query_pending_work(w.cfg.db_path, ml.text_model_id)
+				if after.total() < last_drain_pending {
+					next_queue_check_ms = now_ms + 1_500
+				} else {
+					next_queue_check_ms = now_ms + 60_000
+				}
+				last_drain_pending = -1
+			} else {
+				next_queue_check_ms = now_ms + 1_500
+			}
 		}
 
-		now_ms := time.now().unix_milli()
 		if now_ms - last_maint_ms >= 5_000 {
-			write_state(if worker_running { 1 } else { 0 })
+			guard := write_state(if worker_running { 1 } else { 0 })
+			if was_paused && !guard.paused {
+				next_queue_check_ms = now_ms
+			}
+			was_paused = guard.paused
 			last_maint_ms = now_ms
 		}
 		if dirty {
@@ -111,9 +140,40 @@ pub fn (mut w WatcherService) serve_forever() ! {
 				if p := spawn_sync_worker(w.spawn_images, fast, do_recover) {
 					worker = p
 					worker_running = true
-					write_state(1)
+					last_drain_pending = -1
+					was_paused = write_state(1).paused
 				} else {
 					eprintln('dsearch: failed to spawn ${label} sync worker: ${err}')
+				}
+			} else if !startup_pending && now_ms >= next_queue_check_ms {
+				guard := evaluate_heavy_ml_pause(&w.cfg.settings.resources, w.cfg.state_dir)
+				was_paused = guard.paused
+				q := store.query_pending_work(w.cfg.db_path, ml.text_model_id)
+				needs_sync_drain := q.pdf_pending > 0 || (q.text_embed_pending > 0 && !guard.paused)
+				needs_img_drain := w.spawn_images && w.cfg.settings.indexing.images.enabled
+					&& !guard.paused && (q.image_pending > 0 || q.image_embed_pending > 0)
+				if needs_sync_drain {
+					if p := spawn_sync_worker(w.spawn_images, true, false) {
+						worker = p
+						worker_running = true
+						last_drain_pending = q.total()
+						was_paused = write_state(1).paused
+					} else {
+						eprintln('dsearch: failed to spawn queue-drain sync worker: ${err}')
+						next_queue_check_ms = now_ms + 30_000
+					}
+				} else if needs_img_drain {
+					if p := spawn_image_worker(image_drain_batch_limit) {
+						worker = p
+						worker_running = true
+						last_drain_pending = q.total()
+						was_paused = write_state(1).paused
+					} else {
+						eprintln('dsearch: failed to spawn image queue worker: ${err}')
+						next_queue_check_ms = now_ms + 30_000
+					}
+				} else {
+					next_queue_check_ms = now_ms + 10_000
 				}
 			}
 		}

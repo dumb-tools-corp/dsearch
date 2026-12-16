@@ -28,6 +28,6 @@ Fetched automatically into `third_party/` (not committed to git):
 
 | Tool | Purpose |
 |---|---|
-| **`scrvn2write`** | Extracts text and renders pages from handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`) |
+| **[`rawstroke`](https://github.com/oarabilekoore/rawstroke)** | Extracts text and renders pages from handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`, `.excalidraw`) |
 | **Poppler** (`pdfinfo`, `pdftotext`, `pdftoppm`, `pdfimages`) | Fallback PDF backend only if `libpdfium` is not installed |
 | **`wl-copy`**, **`cliphist`**, **`hyprctl`**, **`wtype`**, **`notify-send`** | Wayland/Hyprland `dsearch ocr` clipboard workflow |

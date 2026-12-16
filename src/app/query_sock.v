@@ -84,13 +84,20 @@ pub fn serve_query_socket(cfg &config.AppConfig) {
 
 	mut last_query_sec := unix_now()
 	mut models_loaded := false
+	idle_unload_secs := u64(30)
 
 	for daemon_is_running() {
 		mut conn := listener.accept() or {
-			if models_loaded && unix_now() - last_query_sec >= 300 {
-				engine.force_unload_all()
+			if (models_loaded || repo_open) && unix_now() - last_query_sec >= idle_unload_secs {
+				if models_loaded {
+					engine.force_unload_all()
+					models_loaded = false
+				}
+				if repo_open {
+					repo.close()
+					repo_open = false
+				}
 				trim_process_heap()
-				models_loaded = false
 			}
 			continue
 		}

@@ -192,3 +192,39 @@ fn test_image_pipeline_order_and_png_metadata() {
 	i_cap := body.index('[Caption]') or { -1 }
 	assert i_ocr >= 0 && i_ocr < i_meta && i_meta < i_tags && i_tags < i_cap
 }
+
+fn test_rawstroke_note_defaults_and_excalidraw() {
+	s := config.default_settings()
+	assert s.indexing.notes.binary == 'rawstroke'
+	assert s.indexing.notes.matches_extension('excalidraw')
+	assert s.indexing.notes.matches_extension('scrvn')
+
+	dir := mk_tmp('rawstroke')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	ex_path := os.join_path(dir, 'sketch.excalidraw')
+	ex_json := '{"type":"excalidraw","version":2,"elements":[{"type":"text","id":"t1","x":10,"y":20,"width":200,"height":30,"text":"Carnot Cycle Notes","fontSize":20,"strokeColor":"#000000"}]}'
+	os.write_file(ex_path, ex_json) or { panic(err) }
+
+	ext := fs.CompositeTextExtractor{
+		images:    s.indexing.images
+		notes:     s.indexing.notes
+		documents: s.indexing.documents
+	}
+	assert ext.classify(ex_path, u64(ex_json.len)) == .note
+	assert fs.is_note_document_path(ex_path)
+	assert domain.resolve_entry_kind(ex_path, false, true, '') == 'note'
+	assert domain.parse_query('type:note carnot').matches_file(ex_path, '', 1000)
+
+	if _ := config.resolve_executable('rawstroke') {
+		pages := fs.extract_note_pages_with_bin(ex_path, 'rawstroke', 10)
+		assert pages.len == 1
+		assert pages[0].body.contains('Carnot Cycle Notes')
+
+		prev := fs.render_note_page_with_bin(ex_path, 1, dir, 'rawstroke') or {
+			panic('rawstroke render failed')
+		}
+		assert os.is_file(prev)
+	}
+}

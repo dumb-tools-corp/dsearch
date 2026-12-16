@@ -189,6 +189,11 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 		q_parts << 'type:${opts.type_filter}'
 	}
 	raw_query := q_parts.join(' ').trim_space()
+	want_previews := is_query_cmd || opts.as_json
+	if opts.image_path.len == 0 && is_impossible_recipe_query(raw_query) {
+		run_impossible_recipe_easter_egg(&opts, want_previews)
+		return
+	}
 	parsed := domain.parse_query(raw_query)
 	use_semantic := if opts.no_semantic {
 		false
@@ -197,7 +202,6 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 	} else {
 		cfg.settings.indexing.embeddings_enabled
 	}
-	want_previews := is_query_cmd || opts.as_json
 
 	// Fast path: query warm daemon over Unix socket (~10-18ms full hybrid semantic!).
 	mut hits := app.query_via_daemon(cfg.query_sock_path, &app.QueryRequest{

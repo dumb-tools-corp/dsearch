@@ -3,7 +3,7 @@
 Fast, local-first search engine for your files, PDFs, handwritten notes, calendars, contacts, ZIM archives, and images. Built as a headless CLI and background daemon that other apps and launchers can query in milliseconds.
 
 - **Instant hybrid search:** combines full-text search (stemming, lemmatization, typo fallback) with local semantic embeddings.
-- **Broad format support:** plain text/code, HTML, PDFs (including embedded figures), EPUB & Office docs, OpenZIM archives, `.ics` calendars, `.vcf` contacts, handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`), and images (OCR + metadata + CLIP tagging).
+- **Broad format support:** plain text/code, HTML, PDFs (including embedded figures), EPUB & Office docs, OpenZIM archives, `.ics` calendars, `.vcf` contacts, handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`, `.excalidraw`), and images (OCR + metadata + CLIP tagging).
 - **Private & laptop-friendly:** 100% offline, pauses heavy ML on battery, and stays ~10 MB idle in the background.
 
 ## Quick Start

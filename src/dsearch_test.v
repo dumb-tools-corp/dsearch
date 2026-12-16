@@ -271,19 +271,31 @@ fn test_sqlite_orm_repository_operations() {
 	// Model job queue lifecycle.
 	repo.enqueue_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert repo.model_job_pending(doc_a, 'pdf_pages') or { panic(err) }
+	assert (repo.load_pending_job_paths('pdf_pages') or { panic(err) })[doc_a]
 	assert repo.claim_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert (repo.recover_interrupted_jobs() or { panic(err) }) == 1
+	// ensure_model_job must not reset attempts on an already queued job.
+	repo.ensure_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert repo.claim_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	repo.fail_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert repo.model_job_pending(doc_a, 'pdf_pages') or { panic(err) }
+	repo.ensure_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert repo.claim_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	repo.fail_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert !(repo.model_job_pending(doc_a, 'pdf_pages') or { panic(err) })
+	assert (repo.load_failed_job_paths('pdf_pages') or { panic(err) })[doc_a]
 	assert !(repo.claim_model_job(doc_a, 'pdf_pages') or { panic(err) })
 	repo.enqueue_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert repo.claim_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	repo.complete_model_job(doc_a, 'pdf_pages') or { panic(err) }
 	assert !(repo.model_job_pending(doc_a, 'pdf_pages') or { panic(err) })
+
+	// Pending work summary & job deletion.
+	repo.ensure_model_job(img_a, 'image_ocr') or { panic(err) }
+	pw := store.query_pending_work(db_path, 'minilm-test')
+	assert pw.pdf_pending == 0 && pw.image_pending == 1
+	repo.delete_model_job(img_a, 'image_ocr') or { panic(err) }
+	assert store.query_pending_work(db_path, 'minilm-test').image_pending == 0
 
 	st := repo.stats() or { panic(err) }
 	assert st.indexed_files == 3 && st.indexed_images == 1 && st.ocr_images == 1

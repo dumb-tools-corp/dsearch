@@ -61,7 +61,31 @@ fn encode_sq8(vec []f32) ![]u8 {
 	return bytes
 }
 
+@[manualfree]
 pub fn (r &SqliteIndexRepository) load_file_records() !map[string]FileRecordMeta {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c'SELECT path, mtime, size, has_body, content_hash, pinned, entry_kind FROM files')
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			mut out := map[string]FileRecordMeta{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				path := sql_col_str(st, 0)
+				sz := C.dsearch_sql_col_int64(st, 2)
+				out[path] = FileRecordMeta{
+					mtime:        C.dsearch_sql_col_int64(st, 1)
+					size:         if sz > 0 { u64(sz) } else { u64(0) }
+					has_body:     C.dsearch_sql_col_int(st, 3) != 0
+					content_hash: sql_col_str(st, 4)
+					pinned:       C.dsearch_sql_col_int(st, 5) != 0
+					entry_kind:   sql_col_str(st, 6)
+				}
+			}
+			return out
+		}
+	}
 	db := r.db
 	rows := sql db {
 		select path, mtime, size, has_body, content_hash, pinned, entry_kind from FileRow
@@ -85,7 +109,32 @@ pub fn (r &SqliteIndexRepository) upsert_content_hash(path string, hash string, 
 		[hash, i64(size).str(), mtime.str(), path])!
 }
 
+@[manualfree]
 pub fn (r &SqliteIndexRepository) load_image_cache() !map[string]domain.CachedImage {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c'SELECT path, mtime, size, ocr_text, meta_text, tags_text, caption_text FROM image_cache')
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			mut out := map[string]domain.CachedImage{}
+			for C.dsearch_sql_step_row(st) != 0 {
+				path := sql_col_str(st, 0)
+				sz := C.dsearch_sql_col_int64(st, 2)
+				out[path] = domain.CachedImage{
+					path:         path
+					mtime:        C.dsearch_sql_col_int64(st, 1)
+					size:         if sz > 0 { u64(sz) } else { u64(0) }
+					ocr_text:     sql_col_str(st, 3)
+					meta_text:    sql_col_str(st, 4)
+					tags_text:    sql_col_str(st, 5)
+					caption_text: sql_col_str(st, 6)
+				}
+			}
+			return out
+		}
+	}
 	db := r.db
 	rows := sql db {
 		select from ImageCacheRow
@@ -121,7 +170,20 @@ pub fn (r &SqliteIndexRepository) upsert_image_cache(img &domain.CachedImage) ! 
 	}!
 }
 
+@[manualfree]
 pub fn (r &SqliteIndexRepository) find_by_inode(dev u64, ino u64) !string {
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	if raw_db != unsafe { nil } {
+		st := C.dsearch_sql_prepare(raw_db, c'SELECT path FROM files WHERE dev = ?1 AND ino = ?2 LIMIT 1')
+		if st != unsafe { nil } {
+			defer {
+				C.dsearch_sql_finalize(st)
+			}
+			C.dsearch_sql_bind_int64(st, 1, i64(dev))
+			C.dsearch_sql_bind_int64(st, 2, i64(ino))
+			return if C.dsearch_sql_step_row(st) != 0 { sql_col_str(st, 0) } else { '' }
+		}
+	}
 	db := r.db
 	dev_i, ino_i := i64(dev), i64(ino)
 	rows := sql db {

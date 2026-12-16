@@ -82,6 +82,7 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 
 	mut existing := s.repo.load_file_records()!
 	mut img_cached := s.repo.load_image_cache()!
+	pending_pdf_jobs := s.repo.load_pending_job_paths('pdf_pages')!
 	text_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
 	clip_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
 
@@ -117,9 +118,24 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 		finish_sync_progress()
 	}
 	if full_sync {
+		mut removed_set := map[string]bool{}
 		for p, meta in existing {
 			if !current_paths[p] && !(meta.pinned && os.exists(p)) {
 				removed_paths << p
+				removed_set[p] = true
+			}
+		}
+		for jp in s.repo.load_all_queued_job_paths() or { []string{} } {
+			if !current_paths[jp] && !removed_set[jp] {
+				is_pinned_alive := if meta := existing[jp] {
+					meta.pinned && os.exists(jp)
+				} else {
+					false
+				}
+				if !is_pinned_alive {
+					removed_paths << jp
+					removed_set[jp] = true
+				}
 			}
 		}
 		if removed_paths.len > 0 {
@@ -181,13 +197,26 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 				emb_missing = prev_has_body && !text_embedded[p_str]
 			}
 		}
-		content_changed := file_changed || emb_missing
+		was_existing := p_str in existing
+		if pending_pdf_jobs[p_str] && (entry.is_dir || !is_paged_doc || entry.size == 0) {
+			s.repo.delete_model_job(p_str, 'pdf_pages') or {}
+		}
+		needs_pdf_retry := !entry.is_dir && is_paged_doc && entry.size > 0 && pending_pdf_jobs[p_str]
+		content_changed := file_changed || emb_missing || needs_pdf_retry
 
 		if !entry.is_dir && file_changed {
 			if is_paged_doc && entry.size > 0 {
-				s.repo.enqueue_model_job(p_str, 'pdf_pages')!
+				if was_existing {
+					s.repo.enqueue_model_job(p_str, 'pdf_pages')!
+				} else {
+					s.repo.ensure_model_job(p_str, 'pdf_pages')!
+				}
 			} else if is_img {
-				s.repo.enqueue_model_job(p_str, 'image_ocr')!
+				if was_existing {
+					s.repo.enqueue_model_job(p_str, 'image_ocr')!
+				} else {
+					s.repo.ensure_model_job(p_str, 'image_ocr')!
+				}
 			}
 		}
 
@@ -197,7 +226,7 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 				print_sync_progress(idx + 1, entries.len, updated, p_str, 'image', 'indexing')
 			}
 			if s.sync_image_entry(&entry, title, current_hash, file_changed, content_changed,
-				spawn_images, allow_heavy_ml, emb_enabled, img_cached, p_str in existing, mut pending_images)! {
+				spawn_images, allow_heavy_ml, emb_enabled, img_cached, was_existing, mut pending_images)! {
 				updated++
 			}
 			continue
@@ -209,7 +238,7 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 			ek := entry_kind_from_file_kind(kind, entry.is_dir, true)
 			print_sync_progress(idx + 1, entries.len, updated, p_str, ek, 'indexing')
 		}
-		if is_paged_doc && !file_changed && emb_missing && allow_heavy_ml {
+		if is_paged_doc && !file_changed && !needs_pdf_retry && emb_missing && allow_heavy_ml {
 			pages := s.repo.load_pdf_pages_text(p_str)!
 			if pages.len > 0 {
 				s.embed_text(p_str, ml.chunk_paged_text(pages), current_hash)

@@ -85,7 +85,7 @@ fn (s &SyncService) process_single_image(entry &domain.FileEntry, hash string, e
 
 	// 1. OCR first
 	if img_cfg.ocr {
-		s.repo.enqueue_model_job(p_str, 'image_ocr')!
+		s.repo.ensure_model_job(p_str, 'image_ocr')!
 		if s.repo.claim_model_job(p_str, 'image_ocr')! {
 			if boxes := s.ml.ocr_boxes(p_str, false) {
 				ic.ocr_text = domain.format_markdown(boxes)
@@ -94,6 +94,8 @@ fn (s &SyncService) process_single_image(entry &domain.FileEntry, hash string, e
 				s.repo.fail_model_job(p_str, 'image_ocr')!
 			}
 		}
+	} else {
+		s.repo.complete_model_job(p_str, 'image_ocr') or {}
 	}
 
 	// 2. EXIF / XMP / PNG Metadata second (<0.1ms pure V)
@@ -180,13 +182,15 @@ fn (s &SyncService) sync_image_entry(entry &domain.FileEntry, title string, curr
 	return true
 }
 
-pub fn (s &SyncService) sync_images(limit int) !int {
+pub fn (mut s SyncService) sync_images(limit int) !int {
 	if !s.cfg.settings.indexing.images.enabled || s.heavy_ml_guard().paused {
 		return 0
 	}
 	apply_background_priority(s.cfg.settings.resources.nice_level, s.cfg.settings.resources.ionice_idle)
 	entries := s.scanner.scan(s.cfg.settings.search.scan_max_depth, s.cfg.settings.search.scan_max_results)
 	img_cached := s.repo.load_image_cache()!
+	pending_img_jobs := s.repo.load_pending_job_paths('image_ocr')!
+	failed_img_jobs := s.repo.load_failed_job_paths('image_ocr')!
 	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
 	text_emb := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
 	clip_emb := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
@@ -196,27 +200,49 @@ pub fn (s &SyncService) sync_images(limit int) !int {
 		none
 	}
 
+	s.last_hb_ms = time.now().unix_milli()
+	mut seen_images := map[string]bool{}
 	mut processed := 0
+	mut stopped_early := false
 	for entry in entries {
-		if (limit > 0 && processed >= limit) || s.heavy_ml_guard().paused {
+		if !daemon_is_running() || (limit > 0 && processed >= limit) || s.heavy_ml_guard().paused {
+			stopped_early = true
 			break
 		}
+		s.maybe_heartbeat()
 		if entry.is_dir || !s.extractor.is_indexable_image(entry.path, entry.size) {
 			continue
 		}
 		p_str := entry.path
+		seen_images[p_str] = true
 		clip_miss := emb_enabled && !clip_emb[p_str]
 		if ic := img_cached[p_str] {
 			body_len := domain.format_image_body(&ic).len
-			if ic.mtime == entry.mtime && ic.size == entry.size && !clip_miss
-				&& (body_len == 0 || text_emb[p_str]) {
-				continue
+			if ic.mtime == entry.mtime && ic.size == entry.size {
+				if failed_img_jobs[p_str] {
+					continue
+				}
+				if !clip_miss && (body_len == 0 || text_emb[p_str]) {
+					if pending_img_jobs[p_str] {
+						s.repo.complete_model_job(p_str, 'image_ocr') or {}
+					}
+					continue
+				}
 			}
+		} else if failed_img_jobs[p_str] {
+			continue
 		}
 		hash := fs.hash_file_blake3(p_str) or { '' }
 		prev := if p_str in img_cached { ?domain.CachedImage(img_cached[p_str]) } else { none }
 		s.process_single_image(&entry, hash, emb_enabled, prev, tag_idx)!
 		processed++
+	}
+	if !stopped_early {
+		for jp, _ in pending_img_jobs {
+			if !seen_images[jp] {
+				s.repo.delete_model_job(jp, 'image_ocr') or {}
+			}
+		}
 	}
 	s.ml.force_unload_all()
 	trim_process_heap()

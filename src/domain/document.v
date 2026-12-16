@@ -117,7 +117,7 @@ pub fn resolve_entry_kind(path string, is_dir bool, has_body bool, stored_kind s
 	if ext in ['vcf', 'vcard'] {
 		return 'contact'
 	}
-	if ext in ['scrvn', 'xopp', 'rnote', 'svgz'] {
+	if ext in ['scrvn', 'xopp', 'rnote', 'svgz', 'excalidraw'] {
 		return 'note'
 	}
 	if is_image_extension(path) {
