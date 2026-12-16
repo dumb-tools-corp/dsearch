@@ -26,6 +26,8 @@ void dsearch_ml_free(DsearchMlCtx* ctx);
 
 int dsearch_ml_embed_text(DsearchMlCtx* ctx, const char* text, float* out_vec, int max_dims,
                           char* err_buf, int err_cap);
+int dsearch_ml_embed_text_batch(DsearchMlCtx* ctx, const char** texts, int count, float* out_vecs,
+                                int max_dims, char* err_buf, int err_cap);
 int dsearch_ml_embed_clip_text(DsearchMlCtx* ctx, const char* text, float* out_vec, int max_dims,
                                char* err_buf, int err_cap);
 int dsearch_ml_embed_clip_image(DsearchMlCtx* ctx, const char* image_path, float* out_vec, int max_dims,

@@ -56,10 +56,20 @@ pub fn (s &QueryService) search_parsed(parsed &domain.ParsedQuery, limit int, mo
 	} else {
 		vec_lim := math.max(fetch_limit * 5, 50)
 		has_text_emb := s.repo.has_any_embeddings(ml.text_model_id, 'text')
-		// Overlap ONNX text query embedding with SQLite lexical search on a background thread.
+		has_clip_emb := parsed.allows_images() && s.repo.has_any_embeddings(ml.clip_model_id, 'clip')
+		// Overlap MiniLM text embedding, CLIP text embedding, and SQLite lexical search across threads.
 		embed_task := if has_text_emb {
 			spawn fn (engine &ml.MlEngine, q string) []f32 {
 				return engine.embed_document(q) or { []f32{} }
+			}(s.ml, text)
+		} else {
+			spawn fn () []f32 {
+				return []f32{}
+			}()
+		}
+		clip_task := if has_clip_emb {
+			spawn fn (engine &ml.MlEngine, q string) []f32 {
+				return engine.embed_clip_text(q) or { []f32{} }
 			}(s.ml, text)
 		} else {
 			spawn fn () []f32 {
@@ -74,13 +84,10 @@ pub fn (s &QueryService) search_parsed(parsed &domain.ParsedQuery, limit int, mo
 				channels << vec_hits
 			}
 		}
-		if parsed.allows_images() && s.repo.has_any_embeddings(ml.clip_model_id, 'clip') {
-			if cvec := s.ml.embed_clip_text(text) {
-				if clip_hits := s.repo.semantic_search(cvec, ml.clip_model_id, 'clip', vec_lim) {
-					channels << clip_hits
-				}
-			} else {
-				eprintln('dsearch: CLIP text encoder unavailable: ${err}')
+		cvec := clip_task.wait()
+		if cvec.len > 0 {
+			if clip_hits := s.repo.semantic_search(cvec, ml.clip_model_id, 'clip', vec_lim) {
+				channels << clip_hits
 			}
 		}
 		hits = reciprocal_rank_fusion(channels, fetch_limit)
@@ -172,7 +179,7 @@ pub fn reciprocal_rank_fusion(channels [][]domain.SearchHit, limit int) []domain
 		has_lex := h.fts > 0.0 || h.phrase || (h.has_explain && h.explain.filename_bonus > 0.0)
 		if !has_lex {
 			is_clip := h.has_explain && 'vector:clip' in h.explain.channels
-			floor := if is_clip { 0.30 } else { 0.38 }
+			floor := if is_clip { 0.30 } else { 0.45 }
 			vec_sim := if h.has_explain { math.max(h.vec, h.explain.dense_vector_sim) } else { h.vec }
 			if vec_sim < floor {
 				continue

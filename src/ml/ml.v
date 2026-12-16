@@ -41,6 +41,7 @@ struct C.DsearchOcrResultC {
 fn C.dsearch_ml_new(models_dir &char, ocr_printed_dir &char, ocr_handwriting_dir &char, threads int) &C.DsearchMlCtx
 fn C.dsearch_ml_free(ctx &C.DsearchMlCtx)
 fn C.dsearch_ml_embed_text(ctx &C.DsearchMlCtx, text &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
+fn C.dsearch_ml_embed_text_batch(ctx &C.DsearchMlCtx, texts &&char, count int, out_vecs &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_embed_clip_text(ctx &C.DsearchMlCtx, text &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_embed_clip_image(ctx &C.DsearchMlCtx, image_path &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_ocr_boxes(ctx &C.DsearchMlCtx, image_path &char, handwriting int) C.DsearchOcrResultC
@@ -209,22 +210,62 @@ pub fn (e &MlEngine) embed_document(text string) ![]f32 {
 		&char(err_buf.data), err_buf.len), buf, err_buf)
 }
 
+@[manualfree]
 pub fn (e &MlEngine) embed_document_chunks(chunks []ChunkInput) ![]domain.EmbeddedChunk {
-	mut out := []domain.EmbeddedChunk{cap: chunks.len}
+	mut inputs := []string{cap: chunks.len}
+	mut page_nos := []int{cap: chunks.len}
 	for ch in chunks {
 		trimmed := ch.text.trim_space()
 		if trimmed.len == 0 {
 			continue
 		}
-		out << domain.EmbeddedChunk{
-			chunk_index: i64(out.len)
-			page_no:     ch.page_no
-			snippet:     domain.take_runes(trimmed, 240)
-			vector:      e.embed_document(trimmed)!
-		}
+		inputs << domain.take_runes(trimmed, chunk_target_chars)
+		page_nos << ch.page_no
 	}
-	if out.len == 0 {
+	if inputs.len == 0 {
 		return error('cannot embed an empty document')
+	}
+	if inputs.len == 1 {
+		vec := e.embed_document(inputs[0])!
+		return [
+			domain.EmbeddedChunk{
+				chunk_index: 0
+				page_no:     page_nos[0]
+				snippet:     domain.take_runes(inputs[0], 240)
+				vector:      vec
+			},
+		]
+	}
+	max_dims := 512
+	mut ptrs := []&char{len: inputs.len, init: unsafe { nil }}
+	for i, s in inputs {
+		ptrs[i] = &char(s.str)
+	}
+	raw_vecs := unsafe { &f32(malloc_noscan(inputs.len * max_dims * int(sizeof(f32)))) }
+	if raw_vecs == unsafe { nil } {
+		return error('out of memory allocating batch embedding buffer')
+	}
+	defer {
+		unsafe { free(raw_vecs) }
+	}
+	mut err_buf := [512]u8{}
+	dims := C.dsearch_ml_embed_text_batch(e.ctx, ptrs.data, inputs.len, raw_vecs, max_dims,
+		&char(&err_buf[0]), 512)
+	if dims <= 0 {
+		return error(unsafe { cstring_to_vstring(&char(&err_buf[0])) })
+	}
+	mut out := []domain.EmbeddedChunk{cap: inputs.len}
+	for i := 0; i < inputs.len; i++ {
+		mut v := []f32{len: dims}
+		unsafe {
+			vmemcpy(v.data, raw_vecs + i * max_dims, dims * int(sizeof(f32)))
+		}
+		out << domain.EmbeddedChunk{
+			chunk_index: i64(i)
+			page_no:     page_nos[i]
+			snippet:     domain.take_runes(inputs[i], 240)
+			vector:      v
+		}
 	}
 	return out
 }

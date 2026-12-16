@@ -146,6 +146,10 @@ pub fn run_config(cfg &config.AppConfig, args []string) ! {
 		print(config.settings_to_toml(&cfg.settings))
 		return
 	}
+	if args[0] in ['-h', '--help', 'help'] {
+		println('Usage: dsearch config <show | path | init | set <key> <value>>')
+		return
+	}
 	match args[0] {
 		'path' { println(cfg.config_path) }
 		'init' {
@@ -188,6 +192,8 @@ fn apply_config_set(mut s config.DsearchSettings, key string, val string) ! {
 		'indexing.documents.zim' { s.indexing.documents.zim = parse_bool_val(val)! }
 		'indexing.images.enabled' { s.indexing.images.enabled = parse_bool_val(val)! }
 		'indexing.images.ocr' { s.indexing.images.ocr = parse_bool_val(val)! }
+		'indexing.images.clip_tags' { s.indexing.images.clip_tags = parse_bool_val(val)! }
+		'indexing.images.caption' { s.indexing.images.caption = parse_bool_val(val)! }
 		'models.inference_threads' { s.models.inference_threads = val.int() }
 		'resources.pause_on_battery' { s.resources.pause_on_battery = parse_bool_val(val)! }
 		'resources.max_cpu_load_per_core' { s.resources.max_cpu_load_per_core = val.f64() }

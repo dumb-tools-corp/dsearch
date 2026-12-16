@@ -2,12 +2,14 @@
 #include "ort_min_api.h"
 
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_SIMD
 #include <stb_image.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <deque>
 #include <dlfcn.h>
 #include <filesystem>
@@ -253,11 +255,75 @@ std::vector<int64_t> tokenize_clip(const std::string& text, const VocabTable& vt
     return ids;
 }
 
-void l2_normalize(std::vector<float>& v) {
-    double sq = 0.0;
-    for (float x : v) sq += static_cast<double>(x) * x;
-    double n = std::sqrt(sq);
-    if (n > 1e-12) for (float& x : v) x = static_cast<float>(x / n);
+static inline void l2_normalize_ptr(float* v, int n) {
+    float sq = 0.0f;
+    int i = 0;
+#ifdef __AVX2__
+    __m256 vsum = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(v + i);
+        vsum = _mm256_fmadd_ps(x, x, vsum);
+    }
+    __m128 lo = _mm256_castps256_ps128(vsum);
+    __m128 hi = _mm256_extractf128_ps(vsum, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    sq = _mm_cvtss_f32(s4);
+#endif
+    for (; i < n; ++i) sq += v[i] * v[i];
+    float norm = std::sqrt(sq);
+    if (norm <= 1e-12f) return;
+    float inv = 1.0f / norm;
+    i = 0;
+#ifdef __AVX2__
+    __m256 vinv = _mm256_set1_ps(inv);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vinv));
+    }
+#endif
+    for (; i < n; ++i) v[i] *= inv;
+}
+
+static inline int64_t argmax_f32(const float* data, int64_t n) {
+    if (n <= 0) return 0;
+    int64_t i = 0;
+    float best_v = data[0];
+    int64_t best_i = 0;
+#ifdef __AVX2__
+    if (n >= 8) {
+        __m256 vmax = _mm256_loadu_ps(data);
+        __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i vcur = vidx;
+        __m256i vstep = _mm256_set1_epi32(8);
+        for (i = 8; i + 8 <= n; i += 8) {
+            vcur = _mm256_add_epi32(vcur, vstep);
+            __m256 v = _mm256_loadu_ps(data + i);
+            __m256 mask = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
+            vmax = _mm256_blendv_ps(vmax, v, mask);
+            vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(mask));
+        }
+        float vals[8];
+        int32_t idxs[8];
+        _mm256_storeu_ps(vals, vmax);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxs), vidx);
+        best_v = vals[0];
+        best_i = idxs[0];
+        for (int k = 1; k < 8; ++k) {
+            if (vals[k] > best_v || (vals[k] == best_v && idxs[k] < best_i)) {
+                best_v = vals[k];
+                best_i = idxs[k];
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (data[i] > best_v) {
+            best_v = data[i];
+            best_i = i;
+        }
+    }
+    return best_i;
 }
 
 struct OrtSessionSlot {
@@ -309,7 +375,7 @@ bool load_ppocr_dict(const fs::path& yml_path, std::vector<std::string>& dict) {
 } // namespace
 
 struct DsearchMlCtx {
-    std::mutex mu;
+    std::mutex mu, text_mu, clip_mu;
     fs::path models_dir, ocr_printed_dir, ocr_handwriting_dir;
     int threads = 2;
 
@@ -323,6 +389,28 @@ struct DsearchMlCtx {
     OrtSessionSlot ocr_printed_det, ocr_printed_rec, ocr_hw_det, ocr_hw_rec;
     OrtSessionSlot caption_enc, caption_dec;
     std::vector<std::string> caption_vocab;
+
+    // 1-slot decoded RGB cache: avoids decoding 5K PNG/JPEG/WebP 3x across OCR -> CLIP -> Caption.
+    std::string cached_img_path;
+    int cached_img_w = 0, cached_img_h = 0;
+    unsigned char* cached_img_rgb = nullptr;
+
+    // 64-entry ring cache for recent query text/CLIP embeddings (cleared on unload).
+    struct QueryCacheEntry {
+        std::string key;
+        std::vector<float> vec;
+    };
+    std::vector<QueryCacheEntry> text_qcache;
+    std::vector<QueryCacheEntry> clip_qcache;
+    size_t text_qcache_next = 0;
+    size_t clip_qcache_next = 0;
+
+    void clear_img_cache() {
+        if (cached_img_rgb) { std::free(cached_img_rgb); cached_img_rgb = nullptr; }
+        cached_img_path.clear();
+        cached_img_w = 0;
+        cached_img_h = 0;
+    }
 
     bool check_status(OrtStatus* st, std::string& err) {
         if (!st) return true;
@@ -433,21 +521,33 @@ struct DsearchMlCtx {
         }
         float* raw = nullptr;
         api->GetTensorMutableData(out_val, reinterpret_cast<void**>(&raw));
-        std::vector<float> vec(hidden, 0.0f);
         if (mean_pool && dims.size() == 3) {
             int64_t tokens = dims[1];
+            std::memset(out_vec, 0, static_cast<size_t>(hidden) * sizeof(float));
             for (int64_t t = 0; t < tokens; ++t) {
                 const float* row = raw + t * hidden;
-                for (int d = 0; d < hidden; ++d) vec[d] += row[d];
+                int d = 0;
+#ifdef __AVX2__
+                for (; d + 8 <= hidden; d += 8) {
+                    _mm256_storeu_ps(out_vec + d, _mm256_add_ps(_mm256_loadu_ps(out_vec + d), _mm256_loadu_ps(row + d)));
+                }
+#endif
+                for (; d < hidden; ++d) out_vec[d] += row[d];
             }
             float inv = 1.0f / static_cast<float>(std::max<int64_t>(1, tokens));
-            for (float& v : vec) v *= inv;
+            int d = 0;
+#ifdef __AVX2__
+            __m256 vinv = _mm256_set1_ps(inv);
+            for (; d + 8 <= hidden; d += 8) {
+                _mm256_storeu_ps(out_vec + d, _mm256_mul_ps(_mm256_loadu_ps(out_vec + d), vinv));
+            }
+#endif
+            for (; d < hidden; ++d) out_vec[d] *= inv;
         } else {
-            std::memcpy(vec.data(), raw, static_cast<size_t>(hidden) * sizeof(float));
+            std::memcpy(out_vec, raw, static_cast<size_t>(hidden) * sizeof(float));
         }
         api->ReleaseValue(out_val);
-        l2_normalize(vec);
-        std::memcpy(out_vec, vec.data(), static_cast<size_t>(hidden) * sizeof(float));
+        l2_normalize_ptr(out_vec, hidden);
         return hidden;
     }
 
@@ -470,12 +570,15 @@ DsearchMlCtx* dsearch_ml_new(const char* models_dir, const char* ocr_printed_dir
 void dsearch_ml_free(DsearchMlCtx* ctx) {
     if (!ctx) return;
     {
-        std::lock_guard<std::mutex> lock(ctx->mu);
+        std::scoped_lock lock(ctx->mu, ctx->text_mu, ctx->clip_mu);
         for (auto* s : {&ctx->minilm, &ctx->clip_text, &ctx->clip_image,
                         &ctx->ocr_printed_det, &ctx->ocr_printed_rec, &ctx->ocr_hw_det, &ctx->ocr_hw_rec,
                         &ctx->caption_enc, &ctx->caption_dec}) {
             s->release(ctx->api);
         }
+        ctx->clear_img_cache();
+        ctx->text_qcache.clear();
+        ctx->clip_qcache.clear();
         if (ctx->mem_info && ctx->api) ctx->api->ReleaseMemoryInfo(ctx->mem_info);
         if (ctx->env && ctx->api) ctx->api->ReleaseEnv(ctx->env);
         if (ctx->dl_handle) dlclose(ctx->dl_handle);
@@ -486,11 +589,20 @@ void dsearch_ml_free(DsearchMlCtx* ctx) {
 int dsearch_ml_embed_text(DsearchMlCtx* ctx, const char* text, float* out_vec, int max_dims,
                           char* err_buf, int err_cap) {
     if (!ctx || !text || !out_vec || max_dims <= 0) { write_err(err_buf, err_cap, "invalid arguments"); return -1; }
-    std::lock_guard<std::mutex> lock(ctx->mu);
+    std::lock_guard<std::mutex> lock(ctx->text_mu);
+    for (const auto& e : ctx->text_qcache) {
+        if (e.key == text && static_cast<int>(e.vec.size()) <= max_dims) {
+            std::memcpy(out_vec, e.vec.data(), e.vec.size() * sizeof(float));
+            return static_cast<int>(e.vec.size());
+        }
+    }
     std::string err;
-    if (!ctx->ensure_text_model(ctx->minilm, "text-minilm", "model_quantized.onnx", "model.onnx", "MiniLM", err)) {
-        write_err(err_buf, err_cap, err);
-        return -1;
+    if (!ctx->minilm.loaded()) {
+        std::lock_guard<std::mutex> init_lock(ctx->mu);
+        if (!ctx->ensure_text_model(ctx->minilm, "text-minilm", "model_quantized.onnx", "model.onnx", "MiniLM", err)) {
+            write_err(err_buf, err_cap, err);
+            return -1;
+        }
     }
     auto ids = tokenize_wordpiece(text, ctx->minilm.vocab, 256);
     std::vector<int64_t> mask(ids.size(), 1), ttype(ids.size(), 0);
@@ -511,17 +623,136 @@ int dsearch_ml_embed_text(DsearchMlCtx* ctx, const char* text, float* out_vec, i
     OrtStatus* st = ctx->api->Run(ctx->minilm.session, nullptr, in_names.data(), in_vals.data(), in_vals.size(), &out_name, 1, &out_val);
     ctx->api->ReleaseValue(t_ids); ctx->api->ReleaseValue(t_mask); ctx->api->ReleaseValue(t_type);
     if (!ctx->check_status(st, err)) { write_err(err_buf, err_cap, err); return -1; }
-    return ctx->finish_embed(out_val, true, out_vec, max_dims, err_buf, err_cap, "MiniLM");
+    int dims = ctx->finish_embed(out_val, true, out_vec, max_dims, err_buf, err_cap, "MiniLM");
+    if (dims > 0 && std::strlen(text) <= 256) {
+        if (ctx->text_qcache.size() < 64) {
+            ctx->text_qcache.push_back({text, std::vector<float>(out_vec, out_vec + dims)});
+        } else {
+            ctx->text_qcache[ctx->text_qcache_next] = {text, std::vector<float>(out_vec, out_vec + dims)};
+            ctx->text_qcache_next = (ctx->text_qcache_next + 1) & 63;
+        }
+    }
+    return dims;
+}
+
+// Batched MiniLM embedding (GEMM across up to 8 chunks per Ort::Run -> 2-3x faster doc indexing!).
+int dsearch_ml_embed_text_batch(DsearchMlCtx* ctx, const char** texts, int count, float* out_vecs,
+                                int max_dims, char* err_buf, int err_cap) {
+    if (!ctx || !texts || count <= 0 || !out_vecs || max_dims <= 0) {
+        write_err(err_buf, err_cap, "invalid batch arguments");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(ctx->text_mu);
+    std::string err;
+    if (!ctx->minilm.loaded()) {
+        std::lock_guard<std::mutex> init_lock(ctx->mu);
+        if (!ctx->ensure_text_model(ctx->minilm, "text-minilm", "model_quantized.onnx", "model.onnx", "MiniLM", err)) {
+            write_err(err_buf, err_cap, err);
+            return -1;
+        }
+    }
+
+    int hidden_out = -1;
+    constexpr int kBatch = 8;
+    for (int base = 0; base < count; base += kBatch) {
+        int bsz = std::min(kBatch, count - base);
+        std::vector<std::vector<int64_t>> tok_rows(bsz);
+        size_t max_len = 1;
+        for (int b = 0; b < bsz; ++b) {
+            tok_rows[b] = tokenize_wordpiece(texts[base + b] ? texts[base + b] : "", ctx->minilm.vocab, 256);
+            if (tok_rows[b].size() > max_len) max_len = tok_rows[b].size();
+        }
+        std::vector<int64_t> ids(static_cast<size_t>(bsz) * max_len, 0);
+        std::vector<int64_t> mask(static_cast<size_t>(bsz) * max_len, 0);
+        std::vector<int64_t> ttype(static_cast<size_t>(bsz) * max_len, 0);
+        for (int b = 0; b < bsz; ++b) {
+            const auto& r = tok_rows[b];
+            for (size_t t = 0; t < r.size(); ++t) {
+                ids[static_cast<size_t>(b) * max_len + t] = r[t];
+                mask[static_cast<size_t>(b) * max_len + t] = 1;
+            }
+        }
+        int64_t shape[2] = {static_cast<int64_t>(bsz), static_cast<int64_t>(max_len)};
+        OrtValue *t_ids = nullptr, *t_mask = nullptr, *t_type = nullptr;
+        ctx->api->CreateTensorWithDataAsOrtValue(ctx->mem_info, ids.data(), ids.size() * 8, shape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &t_ids);
+        ctx->api->CreateTensorWithDataAsOrtValue(ctx->mem_info, mask.data(), mask.size() * 8, shape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &t_mask);
+        ctx->api->CreateTensorWithDataAsOrtValue(ctx->mem_info, ttype.data(), ttype.size() * 8, shape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &t_type);
+
+        std::vector<const char*> in_names;
+        std::vector<const OrtValue*> in_vals;
+        for (const auto& name : ctx->minilm.input_names) {
+            in_names.push_back(name.c_str());
+            in_vals.push_back(name == "input_ids" ? t_ids : (name == "attention_mask" ? t_mask : t_type));
+        }
+        const char* out_name = ctx->minilm.output_names.empty() ? "last_hidden_state" : ctx->minilm.output_names[0].c_str();
+        OrtValue* out_val = nullptr;
+        OrtStatus* st = ctx->api->Run(ctx->minilm.session, nullptr, in_names.data(), in_vals.data(), in_vals.size(), &out_name, 1, &out_val);
+        ctx->api->ReleaseValue(t_ids); ctx->api->ReleaseValue(t_mask); ctx->api->ReleaseValue(t_type);
+        if (!ctx->check_status(st, err)) { write_err(err_buf, err_cap, err); return -1; }
+
+        auto dims = ctx->tensor_dims(out_val);
+        int hidden = dims.empty() ? 0 : static_cast<int>(dims.back());
+        if (hidden <= 0 || hidden > max_dims) {
+            ctx->api->ReleaseValue(out_val);
+            write_err(err_buf, err_cap, "unexpected MiniLM batch output dimensions");
+            return -1;
+        }
+        hidden_out = hidden;
+        float* raw = nullptr;
+        ctx->api->GetTensorMutableData(out_val, reinterpret_cast<void**>(&raw));
+        for (int b = 0; b < bsz; ++b) {
+            float* dst = out_vecs + static_cast<size_t>(base + b) * static_cast<size_t>(max_dims);
+            if (dims.size() == 3) {
+                size_t valid_toks = std::max<size_t>(1, tok_rows[b].size());
+                const float* batch_base = raw + (static_cast<size_t>(b) * max_len) * static_cast<size_t>(hidden);
+                std::memset(dst, 0, static_cast<size_t>(hidden) * sizeof(float));
+                for (size_t t = 0; t < valid_toks; ++t) {
+                    const float* row = batch_base + t * static_cast<size_t>(hidden);
+                    int d = 0;
+#ifdef __AVX2__
+                    for (; d + 8 <= hidden; d += 8) {
+                        _mm256_storeu_ps(dst + d, _mm256_add_ps(_mm256_loadu_ps(dst + d), _mm256_loadu_ps(row + d)));
+                    }
+#endif
+                    for (; d < hidden; ++d) dst[d] += row[d];
+                }
+                float inv = 1.0f / static_cast<float>(valid_toks);
+                int d = 0;
+#ifdef __AVX2__
+                __m256 vinv = _mm256_set1_ps(inv);
+                for (; d + 8 <= hidden; d += 8) {
+                    _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_loadu_ps(dst + d), vinv));
+                }
+#endif
+                for (; d < hidden; ++d) dst[d] *= inv;
+            } else {
+                std::memcpy(dst, raw + static_cast<size_t>(b) * static_cast<size_t>(hidden),
+                            static_cast<size_t>(hidden) * sizeof(float));
+            }
+            l2_normalize_ptr(dst, hidden);
+        }
+        ctx->api->ReleaseValue(out_val);
+    }
+    return hidden_out;
 }
 
 int dsearch_ml_embed_clip_text(DsearchMlCtx* ctx, const char* text, float* out_vec, int max_dims,
                                char* err_buf, int err_cap) {
     if (!ctx || !text || !out_vec || max_dims <= 0) { write_err(err_buf, err_cap, "invalid arguments"); return -1; }
-    std::lock_guard<std::mutex> lock(ctx->mu);
+    std::lock_guard<std::mutex> lock(ctx->clip_mu);
+    for (const auto& e : ctx->clip_qcache) {
+        if (e.key == text && static_cast<int>(e.vec.size()) <= max_dims) {
+            std::memcpy(out_vec, e.vec.data(), e.vec.size() * sizeof(float));
+            return static_cast<int>(e.vec.size());
+        }
+    }
     std::string err;
-    if (!ctx->ensure_text_model(ctx->clip_text, "clip-vit-b32-text", "model.onnx", nullptr, "CLIP text", err)) {
-        write_err(err_buf, err_cap, err);
-        return -1;
+    if (!ctx->clip_text.loaded()) {
+        std::lock_guard<std::mutex> init_lock(ctx->mu);
+        if (!ctx->ensure_text_model(ctx->clip_text, "clip-vit-b32-text", "model.onnx", nullptr, "CLIP text", err)) {
+            write_err(err_buf, err_cap, err);
+            return -1;
+        }
     }
     auto ids = tokenize_clip(text, ctx->clip_text.vocab);
     std::vector<int64_t> mask(ids.size(), 1);
@@ -541,7 +772,98 @@ int dsearch_ml_embed_clip_text(DsearchMlCtx* ctx, const char* text, float* out_v
     OrtStatus* st = ctx->api->Run(ctx->clip_text.session, nullptr, in_names.data(), in_vals.data(), in_vals.size(), &out_name, 1, &out_val);
     ctx->api->ReleaseValue(t_ids); ctx->api->ReleaseValue(t_mask);
     if (!ctx->check_status(st, err)) { write_err(err_buf, err_cap, err); return -1; }
-    return ctx->finish_embed(out_val, false, out_vec, max_dims, err_buf, err_cap, "CLIP text");
+    int dims = ctx->finish_embed(out_val, false, out_vec, max_dims, err_buf, err_cap, "CLIP text");
+    if (dims > 0 && std::strlen(text) <= 256) {
+        if (ctx->clip_qcache.size() < 64) {
+            ctx->clip_qcache.push_back({text, std::vector<float>(out_vec, out_vec + dims)});
+        } else {
+            ctx->clip_qcache[ctx->clip_qcache_next] = {text, std::vector<float>(out_vec, out_vec + dims)};
+            ctx->clip_qcache_next = (ctx->clip_qcache_next + 1) & 63;
+        }
+    }
+    return dims;
+}
+
+// Decode PNG/JPEG/BMP/GIF via stb_image, with dynamic libwebp fallback for .webp images.
+static unsigned char* load_image_rgb(const char* path, int* w, int* h) {
+    int ch = 0;
+    unsigned char* img = stbi_load(path, w, h, &ch, 3);
+    if (img && *w > 0 && *h > 0) return img;
+    if (img) stbi_image_free(img);
+
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return nullptr;
+    std::streamsize sz = f.tellg();
+    if (sz < 12 || sz > 64 * 1024 * 1024) return nullptr;
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) return nullptr;
+    if (!(raw[0] == 'R' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == 'F'
+          && raw[8] == 'W' && raw[9] == 'E' && raw[10] == 'B' && raw[11] == 'P')) {
+        return nullptr;
+    }
+
+    using DecodeFn = uint8_t* (*)(const uint8_t*, size_t, int*, int*);
+    using FreeFn = void (*)(void*);
+    static DecodeFn webp_decode = nullptr;
+    static FreeFn webp_free = nullptr;
+    static bool webp_probed = false;
+    if (!webp_probed) {
+        webp_probed = true;
+        const char* libs[] = {"libwebp.so.7", "libwebp.so", "libwebpdecoder.so.3", "libwebpdecoder.so"};
+        for (const char* name : libs) {
+            void* handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!handle) continue;
+            auto d = reinterpret_cast<DecodeFn>(dlsym(handle, "WebPDecodeRGB"));
+            auto fr = reinterpret_cast<FreeFn>(dlsym(handle, "WebPFree"));
+            if (d) {
+                webp_decode = d;
+                webp_free = fr;
+                break;
+            }
+            dlclose(handle);
+        }
+    }
+    if (!webp_decode) return nullptr;
+    int ww = 0, hh = 0;
+    uint8_t* decoded = webp_decode(raw.data(), raw.size(), &ww, &hh);
+    if (!decoded || ww <= 0 || hh <= 0) {
+        if (decoded) { if (webp_free) webp_free(decoded); else std::free(decoded); }
+        return nullptr;
+    }
+    size_t nbytes = static_cast<size_t>(ww) * static_cast<size_t>(hh) * 3;
+    unsigned char* out = static_cast<unsigned char*>(std::malloc(nbytes));
+    if (out) {
+        std::memcpy(out, decoded, nbytes);
+        *w = ww;
+        *h = hh;
+    }
+    if (webp_free) webp_free(decoded);
+    else std::free(decoded);
+    return out;
+}
+
+// Caller must hold ctx->mu. Returns cached RGB buffer owned by ctx (do NOT free).
+static const unsigned char* get_cached_image_rgb(DsearchMlCtx* ctx, const char* path, int* w, int* h) {
+    if (ctx->cached_img_rgb && ctx->cached_img_path == path) {
+        *w = ctx->cached_img_w;
+        *h = ctx->cached_img_h;
+        return ctx->cached_img_rgb;
+    }
+    ctx->clear_img_cache();
+    int ww = 0, hh = 0;
+    unsigned char* img = load_image_rgb(path, &ww, &hh);
+    if (!img || ww <= 0 || hh <= 0) {
+        if (img) std::free(img);
+        return nullptr;
+    }
+    ctx->cached_img_path = path;
+    ctx->cached_img_w = ww;
+    ctx->cached_img_h = hh;
+    ctx->cached_img_rgb = img;
+    *w = ww;
+    *h = hh;
+    return img;
 }
 
 int dsearch_ml_embed_clip_image(DsearchMlCtx* ctx, const char* image_path, float* out_vec, int max_dims,
@@ -555,32 +877,50 @@ int dsearch_ml_embed_clip_image(DsearchMlCtx* ctx, const char* image_path, float
         if (model.empty()) { write_err(err_buf, err_cap, "CLIP vision model not found in " + root.string()); return -1; }
         if (!ctx->load_session(model, ctx->clip_image, err)) { write_err(err_buf, err_cap, "CLIP vision init: " + err); return -1; }
     }
-    int w = 0, h = 0, ch = 0;
-    unsigned char* img = stbi_load(image_path, &w, &h, &ch, 3);
+    int w = 0, h = 0;
+    const unsigned char* img = get_cached_image_rgb(ctx, image_path, &w, &h);
     if (!img || w <= 0 || h <= 0) { write_err(err_buf, err_cap, "failed to decode image"); return -1; }
 
     constexpr int S = 224;
-    constexpr float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
-    constexpr float stdv[3] = {0.26862954f, 0.26130258f, 0.27577711f};
-    int side = std::min(w, h), ox = (w - side) / 2, oy = (h - side) / 2;
-    std::vector<float> tensor(3 * S * S, 0.0f);
+    constexpr float inv_s0 = 1.0f / (255.0f * 0.26862954f), bias0 = -0.48145466f / 0.26862954f;
+    constexpr float inv_s1 = 1.0f / (255.0f * 0.26130258f), bias1 = -0.45782750f / 0.26130258f;
+    constexpr float inv_s2 = 1.0f / (255.0f * 0.27577711f), bias2 = -0.40821073f / 0.27577711f;
+    const int side = std::min(w, h), ox = (w - side) / 2, oy = (h - side) / 2;
+    const float scale = static_cast<float>(side) / static_cast<float>(S);
+    int x0_lut[S], x1_lut[S];
+    float wx_lut[S];
+    for (int x = 0; x < S; ++x) {
+        float sx = ox + (x + 0.5f) * scale - 0.5f;
+        int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, w - 1);
+        x0_lut[x] = x0 * 3;
+        x1_lut[x] = std::clamp(x0 + 1, 0, w - 1) * 3;
+        wx_lut[x] = sx - x0;
+    }
+    std::vector<float> tensor(3 * S * S);
+    float* pR = tensor.data();
+    float* pG = pR + S * S;
+    float* pB = pG + S * S;
     for (int y = 0; y < S; ++y) {
-        float sy = oy + (y + 0.5f) * side / S - 0.5f;
-        int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, h - 1), y1 = std::clamp(y0 + 1, 0, h - 1);
-        float wy = sy - y0;
+        float sy = oy + (y + 0.5f) * scale - 0.5f;
+        int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, h - 1);
+        int y1 = std::clamp(y0 + 1, 0, h - 1);
+        float wy = sy - y0, wy0 = 1.0f - wy;
+        const unsigned char* row0 = img + static_cast<size_t>(y0) * static_cast<size_t>(w) * 3;
+        const unsigned char* row1 = img + static_cast<size_t>(y1) * static_cast<size_t>(w) * 3;
+        int dst_row = y * S;
         for (int x = 0; x < S; ++x) {
-            float sx = ox + (x + 0.5f) * side / S - 0.5f;
-            int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, w - 1), x1 = std::clamp(x0 + 1, 0, w - 1);
-            float wx = sx - x0;
-            for (int c = 0; c < 3; ++c) {
-                float p00 = img[(y0 * w + x0) * 3 + c], p01 = img[(y0 * w + x1) * 3 + c];
-                float p10 = img[(y1 * w + x0) * 3 + c], p11 = img[(y1 * w + x1) * 3 + c];
-                float v = ((1 - wy) * ((1 - wx) * p00 + wx * p01) + wy * ((1 - wx) * p10 + wx * p11)) / 255.0f;
-                tensor[c * S * S + y * S + x] = (v - mean[c]) / stdv[c];
-            }
+            int ix0 = x0_lut[x], ix1 = x1_lut[x];
+            float wx = wx_lut[x], wx0 = 1.0f - wx;
+            const unsigned char *q00 = row0 + ix0, *q01 = row0 + ix1;
+            const unsigned char *q10 = row1 + ix0, *q11 = row1 + ix1;
+            float r = wy0 * (wx0 * q00[0] + wx * q01[0]) + wy * (wx0 * q10[0] + wx * q11[0]);
+            float g = wy0 * (wx0 * q00[1] + wx * q01[1]) + wy * (wx0 * q10[1] + wx * q11[1]);
+            float b = wy0 * (wx0 * q00[2] + wx * q01[2]) + wy * (wx0 * q10[2] + wx * q11[2]);
+            pR[dst_row + x] = r * inv_s0 + bias0;
+            pG[dst_row + x] = g * inv_s1 + bias1;
+            pB[dst_row + x] = b * inv_s2 + bias2;
         }
     }
-    stbi_image_free(img);
 
     int64_t shape[4] = {1, 3, S, S};
     OrtValue* t_px = nullptr;
@@ -624,24 +964,27 @@ DsearchOcrResultC dsearch_ml_ocr_boxes(DsearchMlCtx* ctx, const char* image_path
         }
     }
 
-    int orig_w = 0, orig_h = 0, ch = 0;
-    unsigned char* img = stbi_load(image_path, &orig_w, &orig_h, &ch, 3);
-    if (!img || orig_w <= 0 || orig_h <= 0) { res.error = dup_cstr("failed to decode image for OCR"); return res; }
+    int orig_w = 0, orig_h = 0;
+    const unsigned char* cached_img = get_cached_image_rgb(ctx, image_path, &orig_w, &orig_h);
+    if (!cached_img || orig_w <= 0 || orig_h <= 0) { res.error = dup_cstr("failed to decode image for OCR"); return res; }
 
+    std::vector<unsigned char> hw_copy;
+    const unsigned char* img = cached_img;
     // Handwriting preprocessing: auto-invert dark-mode note canvases and boost faint stylus contrast.
     if (handwriting != 0) {
         const size_t npix = static_cast<size_t>(orig_w) * static_cast<size_t>(orig_h);
+        hw_copy.assign(cached_img, cached_img + npix * 3);
         uint64_t lum_sum = 0;
         for (size_t i = 0; i < npix; ++i) {
-            lum_sum += (img[i * 3] * 299u + img[i * 3 + 1] * 587u + img[i * 3 + 2] * 114u) / 1000u;
+            lum_sum += (hw_copy[i * 3] * 299u + hw_copy[i * 3 + 1] * 587u + hw_copy[i * 3 + 2] * 114u) / 1000u;
         }
         const bool dark_bg = npix > 0 && (lum_sum / npix) < 128u;
         for (size_t i = 0; i < npix * 3; ++i) {
-            int v = dark_bg ? (255 - static_cast<int>(img[i])) : static_cast<int>(img[i]);
-            // Push faint paper/grid highlights (>232) to white and gently darken stylus ink.
+            int v = dark_bg ? (255 - static_cast<int>(hw_copy[i])) : static_cast<int>(hw_copy[i]);
             v = v >= 232 ? 255 : std::clamp((v * 230) / 232, 0, 255);
-            img[i] = static_cast<unsigned char>(v);
+            hw_copy[i] = static_cast<unsigned char>(v);
         }
+        img = hw_copy.data();
     }
 
     auto bilinear_rgb = [&](float sx, float sy, int c) -> float {
@@ -657,14 +1000,43 @@ DsearchOcrResultC dsearch_ml_ocr_boxes(DsearchMlCtx* ctx, const char* image_path
     float ratio = std::max(orig_w, orig_h) > 960 ? (960.0f / static_cast<float>(std::max(orig_w, orig_h))) : 1.0f;
     int rw = std::max(32, (static_cast<int>(orig_w * ratio) + 16) / 32 * 32);
     int rh = std::max(32, (static_cast<int>(orig_h * ratio) + 16) / 32 * 32);
-    constexpr float mean[3] = {0.485f, 0.456f, 0.406f}, stdv[3] = {0.229f, 0.224f, 0.225f};
-    std::vector<float> det_in(3 * rh * rw, 0.0f);
+    constexpr float inv_s0 = 1.0f / (255.0f * 0.229f), bias0 = -0.485f / 0.229f;
+    constexpr float inv_s1 = 1.0f / (255.0f * 0.224f), bias1 = -0.456f / 0.224f;
+    constexpr float inv_s2 = 1.0f / (255.0f * 0.225f), bias2 = -0.406f / 0.225f;
+    std::vector<int> x0_lut(rw), x1_lut(rw);
+    std::vector<float> wx_lut(rw);
+    const float xscale = static_cast<float>(orig_w) / static_cast<float>(rw);
+    const float yscale = static_cast<float>(orig_h) / static_cast<float>(rh);
+    for (int x = 0; x < rw; ++x) {
+        float sx = (x + 0.5f) * xscale - 0.5f;
+        int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, orig_w - 1);
+        x0_lut[x] = x0 * 3;
+        x1_lut[x] = std::min(x0 + 1, orig_w - 1) * 3;
+        wx_lut[x] = sx - x0;
+    }
+    std::vector<float> det_in(3 * rh * rw);
+    float* pR = det_in.data();
+    float* pG = pR + rh * rw;
+    float* pB = pG + rh * rw;
     for (int y = 0; y < rh; ++y) {
-        float sy = (y + 0.5f) * orig_h / rh - 0.5f;
+        float sy = (y + 0.5f) * yscale - 0.5f;
+        int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, orig_h - 1);
+        int y1 = std::min(y0 + 1, orig_h - 1);
+        float wy = sy - y0, wy0 = 1.0f - wy;
+        const unsigned char* row0 = img + static_cast<size_t>(y0) * static_cast<size_t>(orig_w) * 3;
+        const unsigned char* row1 = img + static_cast<size_t>(y1) * static_cast<size_t>(orig_w) * 3;
+        int dst_row = y * rw;
         for (int x = 0; x < rw; ++x) {
-            float sx = (x + 0.5f) * orig_w / rw - 0.5f;
-            for (int c = 0; c < 3; ++c)
-                det_in[c * rh * rw + y * rw + x] = (bilinear_rgb(sx, sy, c) - mean[c]) / stdv[c];
+            int ix0 = x0_lut[x], ix1 = x1_lut[x];
+            float wx = wx_lut[x], wx0 = 1.0f - wx;
+            const unsigned char *q00 = row0 + ix0, *q01 = row0 + ix1;
+            const unsigned char *q10 = row1 + ix0, *q11 = row1 + ix1;
+            float r = wy0 * (wx0 * q00[0] + wx * q01[0]) + wy * (wx0 * q10[0] + wx * q11[0]);
+            float g = wy0 * (wx0 * q00[1] + wx * q01[1]) + wy * (wx0 * q10[1] + wx * q11[1]);
+            float b = wy0 * (wx0 * q00[2] + wx * q01[2]) + wy * (wx0 * q10[2] + wx * q11[2]);
+            pR[dst_row + x] = r * inv_s0 + bias0;
+            pG[dst_row + x] = g * inv_s1 + bias1;
+            pB[dst_row + x] = b * inv_s2 + bias2;
         }
     }
 
@@ -674,7 +1046,7 @@ DsearchOcrResultC dsearch_ml_ocr_boxes(DsearchMlCtx* ctx, const char* image_path
     const char *det_in_n = det_slot.input_names[0].c_str(), *det_out_n = det_slot.output_names[0].c_str();
     OrtStatus* st = ctx->api->Run(det_slot.session, nullptr, &det_in_n, &t_det, 1, &det_out_n, 1, &det_out);
     ctx->api->ReleaseValue(t_det);
-    if (!ctx->check_status(st, err)) { stbi_image_free(img); res.error = dup_cstr(err); return res; }
+    if (!ctx->check_status(st, err)) { res.error = dup_cstr(err); return res; }
 
     float* prob = nullptr;
     ctx->api->GetTensorMutableData(det_out, reinterpret_cast<void**>(&prob));
@@ -744,7 +1116,7 @@ DsearchOcrResultC dsearch_ml_ocr_boxes(DsearchMlCtx* ctx, const char* image_path
             int conf_cnt = 0;
             for (int64_t t = 0; t < steps; ++t) {
                 const float* row = logits + t * classes;
-                int64_t best = std::max_element(row, row + classes) - row;
+                int64_t best = argmax_f32(row, classes);
                 if (best != 0 && best != prev_idx && static_cast<size_t>(best) < rec_slot.ocr_dict.size()) {
                     decoded += rec_slot.ocr_dict[best];
                     conf_sum += row[best];
@@ -763,7 +1135,6 @@ DsearchOcrResultC dsearch_ml_ocr_boxes(DsearchMlCtx* ctx, const char* image_path
         ctx->api->ReleaseValue(rec_out);
     }
 
-    stbi_image_free(img);
     if (!out_boxes.empty()) {
         res.count = out_boxes.size();
         res.boxes = static_cast<DsearchOcrBoxC*>(std::malloc(res.count * sizeof(DsearchOcrBoxC)));
@@ -786,7 +1157,10 @@ void dsearch_ml_free_ocr_result(DsearchOcrResultC* res) {
 
 int dsearch_ml_force_unload_embeddings(DsearchMlCtx* ctx) {
     if (!ctx) return 0;
-    std::lock_guard<std::mutex> lock(ctx->mu);
+    std::scoped_lock lock(ctx->mu, ctx->text_mu, ctx->clip_mu);
+    ctx->text_qcache.clear();
+    ctx->clip_qcache.clear();
+    ctx->clear_img_cache();
     return ctx->force_unload_slot(ctx->minilm) + ctx->force_unload_slot(ctx->clip_text) +
            ctx->force_unload_slot(ctx->clip_image);
 }
@@ -828,10 +1202,79 @@ int dsearch_ml_caption_image(DsearchMlCtx* ctx, const char* image_path, char* ou
     }
     if (ctx->caption_vocab.empty()) {
         std::ifstream vf(cap_dir / "vocab.txt");
-        std::string line;
-        while (std::getline(vf, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            ctx->caption_vocab.push_back(line);
+        std::string content((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+        size_t first_ws = content.find_first_not_of(" \t\r\n");
+        if (first_ws != std::string::npos && content[first_ws] == '{') {
+            // GPT-2 JSON vocab map: {"token": id, ...}
+            std::vector<std::pair<int, std::string>> entries;
+            entries.reserve(50260);
+            int max_id = -1;
+            size_t pos = first_ws + 1;
+            const size_t n = content.size();
+            while (pos < n) {
+                size_t q1 = content.find('"', pos);
+                if (q1 == std::string::npos) break;
+                std::string tok;
+                size_t p = q1 + 1;
+                while (p < n && content[p] != '"') {
+                    if (content[p] == '\\' && p + 1 < n) {
+                        char esc = content[p + 1];
+                        if (esc == 'n') tok.push_back('\n');
+                        else if (esc == 't') tok.push_back('\t');
+                        else if (esc == 'r') tok.push_back('\r');
+                        else if (esc == 'u' && p + 5 < n) {
+                            unsigned int cp = 0;
+                            for (int k = 0; k < 4; ++k) {
+                                char hc = content[p + 2 + k];
+                                cp <<= 4;
+                                if (hc >= '0' && hc <= '9') cp |= (hc - '0');
+                                else if (hc >= 'a' && hc <= 'f') cp |= (hc - 'a' + 10);
+                                else if (hc >= 'A' && hc <= 'F') cp |= (hc - 'A' + 10);
+                            }
+                            if (cp < 0x80) tok.push_back(static_cast<char>(cp));
+                            else if (cp < 0x800) {
+                                tok.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                tok.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else {
+                                tok.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                tok.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                tok.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            p += 4;
+                        } else tok.push_back(esc);
+                        p += 2;
+                    } else {
+                        tok.push_back(content[p++]);
+                    }
+                }
+                size_t colon = content.find(':', p);
+                if (colon == std::string::npos) break;
+                size_t d = colon + 1;
+                while (d < n && (content[d] == ' ' || content[d] == '\t')) ++d;
+                int id = 0;
+                bool has_dig = false;
+                while (d < n && content[d] >= '0' && content[d] <= '9') {
+                    id = id * 10 + (content[d] - '0');
+                    has_dig = true;
+                    ++d;
+                }
+                if (has_dig) {
+                    if (id > max_id) max_id = id;
+                    entries.emplace_back(id, std::move(tok));
+                }
+                pos = d;
+            }
+            if (max_id >= 0 && max_id < 200000) {
+                ctx->caption_vocab.assign(static_cast<size_t>(max_id) + 1, "");
+                for (auto& kv : entries) ctx->caption_vocab[kv.first] = std::move(kv.second);
+            }
+        } else {
+            std::istringstream iss(content);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                ctx->caption_vocab.push_back(line);
+            }
         }
         if (ctx->caption_vocab.empty()) {
             write_err(err_buf, err_cap, "caption vocab.txt missing or empty");
@@ -839,23 +1282,31 @@ int dsearch_ml_caption_image(DsearchMlCtx* ctx, const char* image_path, char* ou
         }
     }
 
-    int w = 0, h = 0, ch = 0;
-    unsigned char* img = stbi_load(image_path, &w, &h, &ch, 3);
+    int w = 0, h = 0;
+    const unsigned char* img = get_cached_image_rgb(ctx, image_path, &w, &h);
     if (!img || w <= 0 || h <= 0) {
         write_err(err_buf, err_cap, "failed to decode image for captioning");
         return -1;
     }
     constexpr int S = 224;
-    std::vector<float> pix(3 * S * S, 0.0f);
+    constexpr float kScale = 2.0f / 255.0f;
+    int sx_lut[S];
+    for (int x = 0; x < S; ++x) sx_lut[x] = std::clamp((x * w) / S, 0, w - 1) * 3;
+    std::vector<float> pix(3 * S * S);
+    float* pR = pix.data();
+    float* pG = pR + S * S;
+    float* pB = pG + S * S;
     for (int y = 0; y < S; ++y) {
         int sy = std::clamp((y * h) / S, 0, h - 1);
+        const unsigned char* row = img + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3;
+        int dst_row = y * S;
         for (int x = 0; x < S; ++x) {
-            int sx = std::clamp((x * w) / S, 0, w - 1);
-            const unsigned char* p = img + (sy * w + sx) * 3;
-            for (int c = 0; c < 3; ++c) pix[c * S * S + y * S + x] = (p[c] / 255.0f - 0.5f) / 0.5f;
+            const unsigned char* p = row + sx_lut[x];
+            pR[dst_row + x] = p[0] * kScale - 1.0f;
+            pG[dst_row + x] = p[1] * kScale - 1.0f;
+            pB[dst_row + x] = p[2] * kScale - 1.0f;
         }
     }
-    stbi_image_free(img);
 
     int64_t pshape[4] = {1, 3, S, S};
     OrtValue *t_pix = nullptr, *enc_out = nullptr;
@@ -897,7 +1348,7 @@ int dsearch_ml_caption_image(DsearchMlCtx* ctx, const char* image_path, char* ou
         int64_t next_id = eos_id;
         if (dims.size() == 3 && dims[1] > 0 && dims[2] > 0) {
             const float* last = logits + (dims[1] - 1) * dims[2];
-            next_id = std::max_element(last, last + dims[2]) - last;
+            next_id = argmax_f32(last, dims[2]);
         }
         ctx->api->ReleaseValue(dec_out);
         if (next_id == eos_id || (ids.size() > 1 && next_id == ids.back())) break;

@@ -24,8 +24,9 @@ fn make_sync_service(cfg &config.AppConfig, repo &store.SqliteIndexRepository, s
 pub fn run_sync(cfg &config.AppConfig, args []string) ! {
 	if args.len > 0 && args[0] in ['-h', '--help'] {
 		println('Usage: dsearch sync [OPTIONS]')
+		println('  --verify        Re-hash unchanged files with BLAKE3 (slower, full integrity check)')
 		println('  --force         Run embeddings & OCR even on battery / high CPU load')
-		println('  --fast          Skip content hash verification on unchanged metadata')
+		println('  --fast          (default) Trust nanosecond mtime + size on unchanged files')
 		println('  --recover       Requeue interrupted model jobs')
 		println('  --no-images     Skip background image OCR/tagging pass')
 		println('  --images-only   Only process pending images (supports --limit N)')
@@ -52,10 +53,10 @@ pub fn run_sync(cfg &config.AppConfig, args []string) ! {
 	if '--recover' in args {
 		repo.recover_interrupted_jobs() or {}
 	}
-	summary := if '--fast' in args {
-		svc.sync_fast('--no-images' !in args)!
-	} else {
+	summary := if '--verify' in args {
 		svc.sync('--no-images' !in args)!
+	} else {
+		svc.sync_fast('--no-images' !in args)!
 	}
 	if '--quiet' !in args && '--no-images' !in args && '--force' !in args
 		&& summary.pending_images > 0 && !svc.heavy_ml_guard().paused {

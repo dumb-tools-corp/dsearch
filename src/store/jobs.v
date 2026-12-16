@@ -21,31 +21,21 @@ pub fn (r &SqliteIndexRepository) has_any_embeddings(model_id string, modality s
 
 @[manualfree]
 pub fn (r &SqliteIndexRepository) load_embedded_paths(model_id string, modality string) !map[string]bool {
-	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
-	if raw_db != unsafe { nil } {
-		st := C.dsearch_sql_prepare(raw_db, c'SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2')
-		if st != unsafe { nil } {
-			defer {
-				C.dsearch_sql_finalize(st)
-			}
-			C.dsearch_sql_bind_text(st, 1, &char(model_id.str), model_id.len)
-			C.dsearch_sql_bind_text(st, 2, &char(modality.str), modality.len)
-			mut out := map[string]bool{}
-			for C.dsearch_sql_step_row(st) != 0 {
-				p := sql_col_str(st, 0)
-				if p.len > 0 {
-					out[p] = true
-				}
-			}
-			return out
-		}
-	}
-	rows := r.db.exec_param_many('SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2',
-		[model_id, modality])!
 	mut out := map[string]bool{}
-	for row in rows {
-		if row.vals.len > 0 {
-			out[row.vals[0]] = true
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	st := C.dsearch_sql_prepare(raw_db, c'SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2')
+	if st == unsafe { nil } {
+		return out
+	}
+	defer {
+		C.dsearch_sql_finalize(st)
+	}
+	C.dsearch_sql_bind_text(st, 1, &char(model_id.str), model_id.len)
+	C.dsearch_sql_bind_text(st, 2, &char(modality.str), modality.len)
+	for C.dsearch_sql_step_row(st) != 0 {
+		p := sql_col_str(st, 0)
+		if p.len > 0 {
+			out[p] = true
 		}
 	}
 	return out
@@ -93,91 +83,51 @@ pub fn (r &SqliteIndexRepository) delete_model_job(path string, task string) ! {
 }
 
 @[manualfree]
-pub fn (r &SqliteIndexRepository) load_pending_job_paths(task string) !map[string]bool {
-	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
-	if raw_db != unsafe { nil } {
-		st := C.dsearch_sql_prepare(raw_db, c"SELECT path FROM model_jobs WHERE task = ?1 AND status IN ('queued', 'processing') AND attempts < 3")
-		if st != unsafe { nil } {
-			defer {
-				C.dsearch_sql_finalize(st)
-			}
-			C.dsearch_sql_bind_text(st, 1, &char(task.str), task.len)
-			mut out := map[string]bool{}
-			for C.dsearch_sql_step_row(st) != 0 {
-				p := sql_col_str(st, 0)
-				if p.len > 0 {
-					out[p] = true
-				}
-			}
-			return out
-		}
-	}
-	rows := r.db.exec_param("SELECT path FROM model_jobs WHERE task = ?1 AND status IN ('queued', 'processing') AND attempts < 3",
-		task)!
+fn (r &SqliteIndexRepository) load_job_paths_by_query(query &char, task string) map[string]bool {
 	mut out := map[string]bool{}
-	for row in rows {
-		if row.vals.len > 0 {
-			out[row.vals[0]] = true
+	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
+	st := C.dsearch_sql_prepare(raw_db, query)
+	if st == unsafe { nil } {
+		return out
+	}
+	defer {
+		C.dsearch_sql_finalize(st)
+	}
+	C.dsearch_sql_bind_text(st, 1, &char(task.str), task.len)
+	for C.dsearch_sql_step_row(st) != 0 {
+		p := sql_col_str(st, 0)
+		if p.len > 0 {
+			out[p] = true
 		}
 	}
 	return out
 }
 
-@[manualfree]
+pub fn (r &SqliteIndexRepository) load_pending_job_paths(task string) !map[string]bool {
+	return r.load_job_paths_by_query(c"SELECT path FROM model_jobs WHERE task = ?1 AND status IN ('queued', 'processing') AND attempts < 3",
+		task)
+}
+
 pub fn (r &SqliteIndexRepository) load_failed_job_paths(task string) !map[string]bool {
-	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
-	if raw_db != unsafe { nil } {
-		st := C.dsearch_sql_prepare(raw_db, c"SELECT path FROM model_jobs WHERE task = ?1 AND (status = 'failed' OR attempts >= 3)")
-		if st != unsafe { nil } {
-			defer {
-				C.dsearch_sql_finalize(st)
-			}
-			C.dsearch_sql_bind_text(st, 1, &char(task.str), task.len)
-			mut out := map[string]bool{}
-			for C.dsearch_sql_step_row(st) != 0 {
-				p := sql_col_str(st, 0)
-				if p.len > 0 {
-					out[p] = true
-				}
-			}
-			return out
-		}
-	}
-	rows := r.db.exec_param("SELECT path FROM model_jobs WHERE task = ?1 AND (status = 'failed' OR attempts >= 3)",
-		task)!
-	mut out := map[string]bool{}
-	for row in rows {
-		if row.vals.len > 0 {
-			out[row.vals[0]] = true
-		}
-	}
-	return out
+	return r.load_job_paths_by_query(c"SELECT path FROM model_jobs WHERE task = ?1 AND (status = 'failed' OR attempts >= 3)",
+		task)
 }
 
 @[manualfree]
 pub fn (r &SqliteIndexRepository) load_all_queued_job_paths() ![]string {
+	mut out := []string{}
 	raw_db := C.dsearch_sql_raw_db(r.vec_conn)
-	if raw_db != unsafe { nil } {
-		st := C.dsearch_sql_prepare(raw_db, c"SELECT DISTINCT path FROM model_jobs WHERE status IN ('queued', 'processing')")
-		if st != unsafe { nil } {
-			defer {
-				C.dsearch_sql_finalize(st)
-			}
-			mut out := []string{}
-			for C.dsearch_sql_step_row(st) != 0 {
-				p := sql_col_str(st, 0)
-				if p.len > 0 {
-					out << p
-				}
-			}
-			return out
-		}
+	st := C.dsearch_sql_prepare(raw_db, c"SELECT DISTINCT path FROM model_jobs WHERE status IN ('queued', 'processing')")
+	if st == unsafe { nil } {
+		return out
 	}
-	rows := r.db.exec("SELECT DISTINCT path FROM model_jobs WHERE status IN ('queued', 'processing')")!
-	mut out := []string{cap: rows.len}
-	for row in rows {
-		if row.vals.len > 0 {
-			out << row.vals[0]
+	defer {
+		C.dsearch_sql_finalize(st)
+	}
+	for C.dsearch_sql_step_row(st) != 0 {
+		p := sql_col_str(st, 0)
+		if p.len > 0 {
+			out << p
 		}
 	}
 	return out

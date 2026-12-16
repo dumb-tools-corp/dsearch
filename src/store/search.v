@@ -70,10 +70,11 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 	}
 	lim := if limit > 0 { limit } else { 1 }
 	// Strict similarity floor so unrelated queries return zero matches instead of noise.
-	min_sim := if modality == 'clip' { f32(0.30) } else { f32(0.38) }
+	min_sim := if modality == 'clip' { f32(0.30) } else { f32(0.45) }
 	mut raw := []C.DsearchVecHitC{len: lim, init: C.DsearchVecHitC{
-		path:    unsafe { nil }
-		snippet: unsafe { nil }
+		path:       unsafe { nil }
+		snippet:    unsafe { nil }
+		entry_kind: unsafe { nil }
 	}}
 	n := C.dsearch_vec_search(r.vec_conn, query_vector.data, query_vector.len, &char(model_id.str),
 		&char(modality.str), min_sim, lim, raw.data)
@@ -83,28 +84,14 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 	if n <= 0 {
 		return []domain.SearchHit{}
 	}
-	mut paths := []string{cap: n}
-	for i := 0; i < n; i++ {
-		paths << unsafe { cstring_to_vstring(raw[i].path) }
-	}
-	db := r.db
-	file_map := load_file_map(db, paths)!
 	mut scored := []domain.SearchHit{cap: n}
 	for i := 0; i < n; i++ {
-		p := paths[i]
-		f := file_map[p] or { continue }
-		is_dir := f.is_dir != 0
+		p := unsafe { cstring_to_vstring(raw[i].path).clone() }
+		is_dir := raw[i].is_dir != 0
 		sim64 := f64(raw[i].sim)
-		src := domain.resolve_entry_kind(p, is_dir, true, f.entry_kind)
-		mut snip := truncate_snippet(unsafe { cstring_to_vstring(raw[i].snippet) })
-		if snip.len == 0 && src == 'image' {
-			imgs := sql db {
-				select ocr_text from ImageCacheRow where path == p limit 1
-			} or { []ImageCacheRow{} }
-			if imgs.len > 0 && imgs[0].ocr_text.trim_space().len > 0 {
-				snip = truncate_snippet(imgs[0].ocr_text)
-			}
-		}
+		ek := unsafe { cstring_to_vstring(raw[i].entry_kind).clone() }
+		src := domain.resolve_entry_kind(p, is_dir, true, ek)
+		snip := truncate_snippet(unsafe { cstring_to_vstring(raw[i].snippet) })
 		scored << domain.SearchHit{
 			path:        p
 			name:        os.base(p)
@@ -115,8 +102,8 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 			snippet:     snip
 			is_dir:      is_dir
 			page:        raw[i].page_no
-			mtime:       f.mtime
-			size:        if f.size > 0 { u64(f.size) } else { u64(0) }
+			mtime:       raw[i].mtime
+			size:        raw[i].size
 			has_explain: true
 			explain:     domain.ScoreBreakdown{
 				dense_vector_sim:    domain.round3(sim64)

@@ -11,10 +11,14 @@ pub struct C.sqlite3 {}
 pub struct C.sqlite3_stmt {}
 
 pub struct C.DsearchVecHitC {
-	path    &char
-	page_no int
-	snippet &char
-	sim     f32
+	path       &char
+	page_no    int
+	snippet    &char
+	sim        f32
+	mtime      i64
+	size       u64
+	is_dir     int
+	entry_kind &char
 }
 
 fn C.dsearch_vec_open(path &char) &C.sqlite3
@@ -100,9 +104,6 @@ pub fn (mut r SqliteIndexRepository) close() {
 	if r.vec_conn != unsafe { nil } {
 		C.dsearch_vec_close(r.vec_conn)
 		r.vec_conn = unsafe { nil }
-	}
-	if !r.read_only {
-		r.db.exec('PRAGMA optimize;') or {}
 	}
 	r.db.close() or {}
 }

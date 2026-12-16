@@ -16,6 +16,10 @@ typedef struct DsearchVecHitC {
     int page_no;
     char* snippet;
     float sim;
+    int64_t mtime;
+    uint64_t size;
+    int is_dir;
+    char* entry_kind;
 } DsearchVecHitC;
 
 // Flat contiguous SQ8 cache (~5.6 MB for 14.5k 384-dim chunks -> 0.25 ms AVX2 scan!).
@@ -32,8 +36,26 @@ typedef struct DsearchVecCache {
 
 typedef struct DsearchVecDb {
     sqlite3* db;
-    DsearchVecCache cache;
+    sqlite3_stmt* meta_stmt;
+    DsearchVecCache caches[2]; // Slot 0: text (MiniLM), Slot 1: clip — prevents cache thrashing on hybrid queries!
 } DsearchVecDb;
+
+static inline void* dsearch_aligned_alloc32(size_t bytes) {
+    void* p = NULL;
+    if (bytes == 0) bytes = 32;
+    if (posix_memalign(&p, 32, bytes) != 0) return NULL;
+    return p;
+}
+
+static inline void* dsearch_aligned_realloc32(void* old_ptr, size_t old_bytes, size_t new_bytes) {
+    void* np = dsearch_aligned_alloc32(new_bytes);
+    if (!np) return NULL;
+    if (old_ptr && old_bytes > 0) {
+        memcpy(np, old_ptr, old_bytes < new_bytes ? old_bytes : new_bytes);
+        free(old_ptr);
+    }
+    return np;
+}
 
 static inline char* dsearch_vec_strdup(const char* s) {
     if (!s) s = "";
@@ -66,7 +88,9 @@ static inline sqlite3* dsearch_vec_open(const char* path) {
 static inline void dsearch_vec_close(sqlite3* handle) {
     if (!handle) return;
     DsearchVecDb* wrap = (DsearchVecDb*)handle;
-    dsearch_cache_clear(&wrap->cache);
+    if (wrap->meta_stmt) sqlite3_finalize(wrap->meta_stmt);
+    dsearch_cache_clear(&wrap->caches[0]);
+    dsearch_cache_clear(&wrap->caches[1]);
     if (wrap->db) sqlite3_close(wrap->db);
     free(wrap);
 }
@@ -75,6 +99,7 @@ static inline void dsearch_vec_free_hits(DsearchVecHitC* hits, int count) {
     for (int i = 0; i < count; ++i) {
         free(hits[i].path);
         free(hits[i].snippet);
+        free(hits[i].entry_kind);
     }
 }
 
@@ -88,12 +113,30 @@ static inline int64_t dsearch_db_data_version(sqlite3* db) {
     return v;
 }
 
-static inline void dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, const char* modality, int q_len) {
+static inline int64_t dsearch_sum_sq_i8(const int8_t* v, int n) {
+    int i = 0;
+    int64_t nsq = 0;
+#ifdef __AVX2__
+    __m256i acc = _mm256_setzero_si256();
+    for (; i + 16 <= n; i += 16) {
+        __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(v + i)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(x, x));
+    }
+    int32_t td[8];
+    _mm256_storeu_si256((__m256i*)td, acc);
+    nsq = (int64_t)td[0] + td[1] + td[2] + td[3] + td[4] + td[5] + td[6] + td[7];
+#endif
+    for (; i < n; ++i) nsq += (int32_t)v[i] * (int32_t)v[i];
+    return nsq;
+}
+
+static inline DsearchVecCache* dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, const char* modality, int q_len) {
     int64_t ver = dsearch_db_data_version(w->db);
-    DsearchVecCache* c = &w->cache;
+    int slot = (modality && strcmp(modality, "clip") == 0) ? 1 : 0;
+    DsearchVecCache* c = &w->caches[slot];
     if (c->vecs && c->data_version == ver && c->dims == q_len &&
         strcmp(c->model_id, model_id) == 0 && strcmp(c->modality, modality) == 0) {
-        return;
+        return c;
     }
     dsearch_cache_clear(c);
     c->data_version = ver;
@@ -103,13 +146,13 @@ static inline void dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, c
 
     sqlite3_stmt* stmt = NULL;
     const char* sql = "SELECT rowid, dimensions, vector FROM embedding_vectors WHERE model_id = ?1 AND modality = ?2";
-    if (sqlite3_prepare_v2(w->db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+    if (sqlite3_prepare_v2(w->db, sql, -1, &stmt, NULL) != SQLITE_OK) return c;
     sqlite3_bind_text(stmt, 1, model_id, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 2, modality, -1, SQLITE_STATIC);
 
     int cap = 1024;
-    c->vecs = (int8_t*)malloc((size_t)cap * (size_t)q_len);
-    c->inv_norms = (float*)malloc((size_t)cap * sizeof(float));
+    c->vecs = (int8_t*)dsearch_aligned_alloc32((size_t)cap * (size_t)q_len);
+    c->inv_norms = (float*)dsearch_aligned_alloc32((size_t)cap * sizeof(float));
     c->rowids = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -119,16 +162,17 @@ static inline void dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, c
         if (!blob) continue;
 
         if (c->count >= cap) {
+            int old_cap = cap;
             cap *= 2;
-            c->vecs = (int8_t*)realloc(c->vecs, (size_t)cap * (size_t)q_len);
-            c->inv_norms = (float*)realloc(c->inv_norms, (size_t)cap * sizeof(float));
+            c->vecs = (int8_t*)dsearch_aligned_realloc32(c->vecs, (size_t)old_cap * (size_t)q_len, (size_t)cap * (size_t)q_len);
+            c->inv_norms = (float*)dsearch_aligned_realloc32(c->inv_norms, (size_t)old_cap * sizeof(float), (size_t)cap * sizeof(float));
             c->rowids = (int64_t*)realloc(c->rowids, (size_t)cap * sizeof(int64_t));
         }
         int8_t* dst = c->vecs + (size_t)c->count * (size_t)q_len;
         int64_t nsq = 0;
         if (blen == 4 + q_len) {
             memcpy(dst, blob + 4, (size_t)q_len);
-            for (int i = 0; i < q_len; ++i) nsq += (int32_t)dst[i] * (int32_t)dst[i];
+            nsq = dsearch_sum_sq_i8(dst, q_len);
         } else if (blen == q_len * 4) {
             const float* fv = (const float*)blob;
             float max_a = 0.0f;
@@ -137,8 +181,8 @@ static inline void dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, c
             for (int i = 0; i < q_len; ++i) {
                 int q = (int)lrintf(fv[i] * inv);
                 dst[i] = (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
-                nsq += (int32_t)dst[i] * (int32_t)dst[i];
             }
+            nsq = dsearch_sum_sq_i8(dst, q_len);
         } else {
             continue;
         }
@@ -148,22 +192,75 @@ static inline void dsearch_ensure_cache(DsearchVecDb* w, const char* model_id, c
         c->count++;
     }
     sqlite3_finalize(stmt);
+    return c;
 }
 
-// 16-wide integer AVX2 dot-product (no nsq/sqrtf needed: inv_norm is precomputed!).
+#ifdef __AVX2__
+static inline int32_t dsearch_hsum_epi32(__m256i vsum) {
+    __m128i lo = _mm256_castsi256_si128(vsum);
+    __m128i hi = _mm256_extracti128_si256(vsum, 1);
+    __m128i s4 = _mm_add_epi32(lo, hi);
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s4);
+}
+
+// Quant-style 4-way simultaneous AVX2 GEMV kernel: loads q16 ONCE per 4 database vectors!
+static inline void dsearch_dot4_i16_i8(const int16_t* q16,
+                                       const int8_t* v0, const int8_t* v1,
+                                       const int8_t* v2, const int8_t* v3,
+                                       int n, float out4[4]) {
+    int i = 0;
+    __m256i d0 = _mm256_setzero_si256();
+    __m256i d1 = _mm256_setzero_si256();
+    __m256i d2 = _mm256_setzero_si256();
+    __m256i d3 = _mm256_setzero_si256();
+    for (; i + 16 <= n; i += 16) {
+        __m256i vq = _mm256_load_si256((const __m256i*)(q16 + i));
+        d0 = _mm256_add_epi32(d0, _mm256_madd_epi16(vq, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(v0 + i)))));
+        d1 = _mm256_add_epi32(d1, _mm256_madd_epi16(vq, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(v1 + i)))));
+        d2 = _mm256_add_epi32(d2, _mm256_madd_epi16(vq, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(v2 + i)))));
+        d3 = _mm256_add_epi32(d3, _mm256_madd_epi16(vq, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(v3 + i)))));
+    }
+    int64_t r0 = dsearch_hsum_epi32(d0);
+    int64_t r1 = dsearch_hsum_epi32(d1);
+    int64_t r2 = dsearch_hsum_epi32(d2);
+    int64_t r3 = dsearch_hsum_epi32(d3);
+    for (; i < n; ++i) {
+        int32_t qv = (int32_t)q16[i];
+        r0 += qv * (int32_t)v0[i];
+        r1 += qv * (int32_t)v1[i];
+        r2 += qv * (int32_t)v2[i];
+        r3 += qv * (int32_t)v3[i];
+    }
+    out4[0] = (float)r0;
+    out4[1] = (float)r1;
+    out4[2] = (float)r2;
+    out4[3] = (float)r3;
+}
+#endif
+
+// 32-wide dual-accumulator integer AVX2 dot-product (saturates both AVX2 multiply-add ports).
 static inline float dsearch_dot_i16_i8(const int16_t* q16, const int8_t* iv, int n) {
     int i = 0;
     int64_t dot = 0;
 #ifdef __AVX2__
-    __m256i vdot = _mm256_setzero_si256();
+    __m256i vdot0 = _mm256_setzero_si256();
+    __m256i vdot1 = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        __m256i vi0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(iv + i)));
+        __m256i vq0 = _mm256_load_si256((const __m256i*)(q16 + i));
+        __m256i vi1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(iv + i + 16)));
+        __m256i vq1 = _mm256_load_si256((const __m256i*)(q16 + i + 16));
+        vdot0 = _mm256_add_epi32(vdot0, _mm256_madd_epi16(vq0, vi0));
+        vdot1 = _mm256_add_epi32(vdot1, _mm256_madd_epi16(vq1, vi1));
+    }
     for (; i + 16 <= n; i += 16) {
         __m256i vi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(iv + i)));
-        __m256i vq = _mm256_loadu_si256((const __m256i*)(q16 + i));
-        vdot = _mm256_add_epi32(vdot, _mm256_madd_epi16(vq, vi));
+        __m256i vq = _mm256_load_si256((const __m256i*)(q16 + i));
+        vdot0 = _mm256_add_epi32(vdot0, _mm256_madd_epi16(vq, vi));
     }
-    int32_t td[8];
-    _mm256_storeu_si256((__m256i*)td, vdot);
-    dot = (int64_t)td[0] + td[1] + td[2] + td[3] + td[4] + td[5] + td[6] + td[7];
+    dot = (int64_t)dsearch_hsum_epi32(_mm256_add_epi32(vdot0, vdot1));
 #endif
     for (; i < n; ++i) dot += (int32_t)q16[i] * (int32_t)iv[i];
     return (float)dot;
@@ -182,11 +279,10 @@ static inline int dsearch_vec_search(sqlite3* handle, const float* q, int q_len,
     float q_norm = sqrtf(q_nsq);
     if (q_norm <= 1e-6f) return 0;
 
-    dsearch_ensure_cache(w, model_id, modality, q_len);
-    DsearchVecCache* c = &w->cache;
-    if (c->count == 0) return 0;
+    DsearchVecCache* c = dsearch_ensure_cache(w, model_id, modality, q_len);
+    if (!c || c->count == 0) return 0;
 
-    int16_t q16[1024];
+    int16_t q16[1024] __attribute__((aligned(32)));
     float q16_nsq = 0.0f;
     float q_scale = 32767.0f / q_norm;
     for (int i = 0; i < q_len; ++i) {
@@ -203,7 +299,35 @@ static inline int dsearch_vec_search(sqlite3* handle, const float* q, int q_len,
     float top_sims[256];
     int top_n = 0, worst = 0;
 
-    for (int idx = 0; idx < c->count; ++idx) {
+    int idx = 0;
+#ifdef __AVX2__
+    const size_t stride = (size_t)q_len;
+    for (; idx + 4 <= c->count; idx += 4) {
+        if (idx + 8 < c->count) {
+            __builtin_prefetch(c->vecs + (size_t)(idx + 8) * stride, 0, 1);
+            __builtin_prefetch(c->vecs + (size_t)(idx + 10) * stride, 0, 1);
+        }
+        const int8_t* base = c->vecs + (size_t)idx * stride;
+        float dots[4];
+        dsearch_dot4_i16_i8(q16, base, base + stride, base + 2 * stride, base + 3 * stride, q_len, dots);
+        for (int b = 0; b < 4; ++b) {
+            float sim = dots[b] * c->inv_norms[idx + b] * inv_q16_norm;
+            if (__builtin_expect(sim < min_sim, 1)) continue;
+            if (top_n < top_cap) {
+                top_rids[top_n] = c->rowids[idx + b];
+                top_sims[top_n] = sim;
+                if (top_n == 0 || sim < top_sims[worst]) worst = top_n;
+                top_n++;
+            } else if (sim > top_sims[worst]) {
+                top_rids[worst] = c->rowids[idx + b];
+                top_sims[worst] = sim;
+                worst = 0;
+                for (int k = 1; k < top_n; ++k) if (top_sims[k] < top_sims[worst]) worst = k;
+            }
+        }
+    }
+#endif
+    for (; idx < c->count; ++idx) {
         float sim = dsearch_dot_i16_i8(q16, c->vecs + (size_t)idx * (size_t)q_len, q_len) *
                     c->inv_norms[idx] * inv_q16_norm;
         if (sim < min_sim) continue;
@@ -229,10 +353,19 @@ static inline int dsearch_vec_search(sqlite3* handle, const float* q, int q_len,
         top_rids[j + 1] = kr; top_sims[j + 1] = ks;
     }
 
-    // Fetch metadata ONLY for the top winning chunks via O(log N) rowid PK lookup!
-    sqlite3_stmt* st = NULL;
-    if (sqlite3_prepare_v2(w->db, "SELECT path, COALESCE(page_no, 0), snippet FROM embedding_vectors WHERE rowid = ?1",
-                           -1, &st, NULL) != SQLITE_OK) return 0;
+    // Reuse pre-prepared statement across queries (zero SQL parse/plan overhead per query!).
+    if (!w->meta_stmt) {
+        const char* meta_sql =
+            "SELECT ev.path, COALESCE(ev.page_no, 0), "
+            "COALESCE(NULLIF(ev.snippet, ''), NULLIF(ic.ocr_text, ''), NULLIF(ic.caption_text, ''), ''), "
+            "f.mtime, f.size, f.is_dir, COALESCE(f.entry_kind, '') "
+            "FROM embedding_vectors ev "
+            "JOIN files f ON f.path = ev.path "
+            "LEFT JOIN image_cache ic ON ic.path = ev.path "
+            "WHERE ev.rowid = ?1";
+        if (sqlite3_prepare_v2(w->db, meta_sql, -1, &w->meta_stmt, NULL) != SQLITE_OK) return 0;
+    }
+    sqlite3_stmt* st = w->meta_stmt;
     int count = 0;
     for (int i = 0; i < top_n && count < limit; ++i) {
         sqlite3_reset(st);
@@ -247,9 +380,14 @@ static inline int dsearch_vec_search(sqlite3* handle, const float* q, int q_len,
         out[count].page_no = sqlite3_column_int(st, 1);
         out[count].snippet = dsearch_vec_strdup((const char*)sqlite3_column_text(st, 2));
         out[count].sim = top_sims[i];
+        out[count].mtime = sqlite3_column_int64(st, 3);
+        int64_t sz = sqlite3_column_int64(st, 4);
+        out[count].size = (uint64_t)(sz > 0 ? sz : 0);
+        out[count].is_dir = sqlite3_column_int(st, 5);
+        out[count].entry_kind = dsearch_vec_strdup((const char*)sqlite3_column_text(st, 6));
         count++;
     }
-    sqlite3_finalize(st);
+    sqlite3_reset(st);
     return count;
 }
 

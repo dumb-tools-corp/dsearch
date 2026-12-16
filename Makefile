@@ -4,7 +4,7 @@ SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 SERVICE_NAME := dsearch-daemon.service
 
 CXX ?= g++
-CXXFLAGS ?= -O3 -march=native -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -Ithird_party/stb -I/usr/include/stb
+CXXFLAGS ?= -O3 -march=native -std=c++17 -fPIC -fno-math-errno -fno-trapping-math -funroll-loops -fno-plt -Wall -Wextra -Wno-unused-parameter -Ithird_party/stb -I/usr/include/stb
 LDFLAGS_PORTABLE := -Wl,-rpath,'$$ORIGIN' -Wl,--as-needed
 
 ORT_STATIC ?= $(firstword $(wildcard $(HOME)/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/libonnxruntime.a))
@@ -41,7 +41,7 @@ build: $(ML_LIB)
 	v -cc gcc -cflags "-O3 -march=native $(SQLITE_LINK) $(LDFLAGS_PORTABLE)" -o dsearch src
 
 release: $(ML_LIB)
-	v -prod -cc gcc -cflags "-O3 -march=native $(SQLITE_LINK) $(LDFLAGS_PORTABLE)" -o dsearch src
+	v -prod -cc gcc -cflags "-O3 -march=native -fno-plt $(SQLITE_LINK) $(LDFLAGS_PORTABLE)" -o dsearch src
 
 run: build
 	./dsearch daemon

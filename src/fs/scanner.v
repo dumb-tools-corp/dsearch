@@ -146,9 +146,13 @@ fn (s &WalkDirScanner) walk_dir_buf(mut path_buf &u8, dir_len int, depth int, ma
 	}
 }
 
-pub fn (s &WalkDirScanner) scan(max_depth int, max_results int) []domain.FileEntry {
-	init_cap := if max_results > 0 && max_results < 4096 { max_results } else { 4096 }
+fn (s &WalkDirScanner) scan_single_root(root string, max_depth int, max_results int) []domain.FileEntry {
+	init_cap := if max_results > 0 && max_results < 2048 { max_results } else { 2048 }
 	mut found := []domain.FileEntry{cap: init_cap}
+	clean := root.trim_right('/')
+	if clean.len == 0 || clean.len >= max_scan_path_bytes || !os.is_dir(clean) {
+		return found
+	}
 	mut path_buf := unsafe { vcalloc(max_scan_path_bytes) }
 	if path_buf == unsafe { nil } {
 		return found
@@ -156,18 +160,38 @@ pub fn (s &WalkDirScanner) scan(max_depth int, max_results int) []domain.FileEnt
 	defer {
 		unsafe { free(path_buf) }
 	}
+	unsafe {
+		vmemcpy(path_buf, clean.str, clean.len)
+		path_buf[clean.len] = 0
+	}
+	s.walk_dir_buf(mut path_buf, clean.len, 1, max_depth, max_results, mut found)
+	return found
+}
+
+pub fn (s &WalkDirScanner) scan(max_depth int, max_results int) []domain.FileEntry {
+	if s.roots.len <= 1 {
+		return if s.roots.len == 1 {
+			s.scan_single_root(s.roots[0], max_depth, max_results)
+		} else {
+			[]domain.FileEntry{}
+		}
+	}
+	// Walk all configured roots concurrently (each worker owns its own 4 KB path buffer).
+	mut tasks := []thread []domain.FileEntry{cap: s.roots.len}
 	for root in s.roots {
-		clean := root.trim_right('/')
-		if clean.len == 0 || clean.len >= max_scan_path_bytes || !os.is_dir(clean) {
-			continue
-		}
-		unsafe {
-			vmemcpy(path_buf, clean.str, clean.len)
-			path_buf[clean.len] = 0
-		}
-		s.walk_dir_buf(mut path_buf, clean.len, 1, max_depth, max_results, mut found)
-		if found.len >= max_results {
-			break
+		tasks << spawn fn (sc &WalkDirScanner, r string, md int, mr int) []domain.FileEntry {
+			return sc.scan_single_root(r, md, mr)
+		}(s, root, max_depth, max_results)
+	}
+	init_cap := if max_results > 0 && max_results < 4096 { max_results } else { 4096 }
+	mut found := []domain.FileEntry{cap: init_cap}
+	for t in tasks {
+		part := t.wait()
+		for e in part {
+			if found.len >= max_results {
+				return found
+			}
+			found << e
 		}
 	}
 	return found

@@ -73,18 +73,34 @@ pub fn (mut s SyncService) sync_target(target_path string, spawn_images bool) !d
 fn (mut s SyncService) sync_with_options(spawn_images bool, verify_hashes bool) !domain.SyncSummary {
 	apply_background_priority(s.cfg.settings.resources.nice_level, s.cfg.settings.resources.ionice_idle)
 	os.mkdir_all(s.cfg.state_dir)!
-	entries := s.scanner.scan(s.cfg.settings.search.scan_max_depth, s.cfg.settings.search.scan_max_results)
-	return s.sync_entries(entries, true, spawn_images, verify_hashes)
+	// Overlap parallel filesystem walking with SQLite metadata loading.
+	scan_task := spawn fn (sc &fs.WalkDirScanner, md int, mr int) []domain.FileEntry {
+		return sc.scan(md, mr)
+	}(s.scanner, s.cfg.settings.search.scan_max_depth, s.cfg.settings.search.scan_max_results)
+	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
+	mut existing := s.repo.load_file_records()!
+	mut img_meta := s.repo.load_image_cache_meta()!
+	pending_pdf_jobs := s.repo.load_pending_job_paths('pdf_pages')!
+	text_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
+	clip_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
+	entries := scan_task.wait()
+	return s.sync_entries_loaded(entries, true, spawn_images, verify_hashes, mut existing, mut
+		img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
 }
 
 fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, spawn_images bool, verify_hashes bool) !domain.SyncSummary {
 	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
-
 	mut existing := s.repo.load_file_records()!
-	mut img_cached := s.repo.load_image_cache()!
+	mut img_meta := s.repo.load_image_cache_meta()!
 	pending_pdf_jobs := s.repo.load_pending_job_paths('pdf_pages')!
 	text_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
 	clip_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
+	return s.sync_entries_loaded(entries, full_sync, spawn_images, verify_hashes, mut existing, mut
+		img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
+}
+
+fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync bool, spawn_images bool, verify_hashes bool, mut existing map[string]store.FileRecordMeta, mut img_meta map[string]store.ImageCacheMeta, pending_pdf_jobs map[string]bool, text_embedded map[string]bool, clip_embedded map[string]bool) !domain.SyncSummary {
+	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
 
 	mut current_paths := map[string]bool{}
 	for e in entries {
@@ -101,11 +117,10 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 		if old_path.len > 0 && old_path != entry.path && !current_paths[old_path] {
 			if (s.repo.rename_path(old_path, entry.path, entry.is_dir)!) > 0 {
 				existing.delete(old_path)
-				if old_path in img_cached {
-					mut ic := img_cached[old_path]
-					img_cached.delete(old_path)
-					ic.path = entry.path
-					img_cached[entry.path] = ic
+				if old_path in img_meta {
+					ic := img_meta[old_path]
+					img_meta.delete(old_path)
+					img_meta[entry.path] = ic
 				}
 				moved++
 			}
@@ -159,15 +174,34 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 				'scanning')
 		}
 		mut metadata_changed := true
-		mut prev_hash, mut prev_has_body := '', false
+		mut prev_hash, mut prev_has_body, mut prev_kind := '', false, ''
 		if prev := existing[p_str] {
-			prev_hash, prev_has_body = prev.content_hash, prev.has_body
+			prev_hash, prev_has_body, prev_kind = prev.content_hash, prev.has_body, prev.entry_kind
 			if prev.mtime == entry.mtime && prev.size == entry.size {
 				metadata_changed = false
 			} else if prev.size == entry.size && prev.mtime % 1_000_000_000 == 0
 				&& prev.mtime / 1_000_000_000 == entry.mtime / 1_000_000_000 {
 				s.repo.touch_file_mtime(p_str, entry.mtime) or {}
 				metadata_changed = false
+			}
+		}
+
+		// Fast path: unchanged file with no pending retry or missing embedding needs zero disk I/O.
+		if !metadata_changed && !verify_hashes && !pending_pdf_jobs[p_str] {
+			if entry.is_dir {
+				continue
+			}
+			if prev_kind == 'image' {
+				txt_avail := if ic := img_meta[p_str] { ic.has_ocr } else { false }
+				img_emb_miss := emb_enabled && (!clip_embedded[p_str] || (txt_avail && !text_embedded[p_str]))
+				if !img_emb_miss && prev_hash.len > 0 {
+					continue
+				}
+			} else {
+				doc_emb_miss := emb_enabled && prev_has_body && !text_embedded[p_str]
+				if !doc_emb_miss && (prev_hash.len > 0 || !prev_has_body) {
+					continue
+				}
 			}
 		}
 
@@ -191,7 +225,7 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 		mut emb_missing := false
 		if emb_enabled && !entry.is_dir {
 			if is_img {
-				txt_avail := if ic := img_cached[p_str] { ic.ocr_text.trim_space().len > 0 } else { false }
+				txt_avail := if ic := img_meta[p_str] { ic.has_ocr } else { false }
 				emb_missing = !clip_embedded[p_str] || (txt_avail && !text_embedded[p_str])
 			} else {
 				emb_missing = prev_has_body && !text_embedded[p_str]
@@ -226,7 +260,7 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 				print_sync_progress(idx + 1, entries.len, updated, p_str, 'image', 'indexing')
 			}
 			if s.sync_image_entry(&entry, title, current_hash, file_changed, content_changed,
-				spawn_images, allow_heavy_ml, emb_enabled, img_cached, was_existing, mut pending_images)! {
+				spawn_images, allow_heavy_ml, emb_enabled, img_meta, was_existing, mut pending_images)! {
 				updated++
 			}
 			continue
@@ -295,13 +329,18 @@ fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, 
 	if s.verbose {
 		finish_sync_progress()
 	}
+	mutated := updated > 0 || moved > 0 || removed_paths.len > 0
 	if full_sync {
-		write_compat_files(s.cfg.cache_txt, s.cfg.rev_file, entries)!
-	} else {
+		if mutated || !os.is_file(s.cfg.cache_txt) {
+			write_compat_files(s.cfg.cache_txt, s.cfg.rev_file, entries)!
+		}
+	} else if mutated {
 		bump_revision(s.cfg.rev_file)
 	}
-	s.ml.force_unload_all()
-	trim_process_heap()
+	if mutated {
+		s.ml.force_unload_all()
+		trim_process_heap()
+	}
 	return domain.SyncSummary{
 		total:          entries.len
 		updated:        updated

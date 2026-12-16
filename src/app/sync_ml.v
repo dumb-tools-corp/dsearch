@@ -6,6 +6,7 @@ import time
 import domain
 import fs
 import ml
+import store
 
 fn (s &SyncService) embed_text(path string, chunks []ml.ChunkInput, hash string) {
 	if chunks.len == 0 {
@@ -133,7 +134,7 @@ fn (s &SyncService) process_single_image(entry &domain.FileEntry, hash string, e
 	}
 }
 
-fn (s &SyncService) sync_image_entry(entry &domain.FileEntry, title string, current_hash string, file_changed bool, content_changed bool, spawn_images bool, allow_heavy_ml bool, emb_enabled bool, img_cached map[string]domain.CachedImage, in_existing bool, mut pending_images &int) !bool {
+fn (s &SyncService) sync_image_entry(entry &domain.FileEntry, title string, current_hash string, file_changed bool, content_changed bool, spawn_images bool, allow_heavy_ml bool, emb_enabled bool, img_meta map[string]store.ImageCacheMeta, in_existing bool, mut pending_images &int) !bool {
 	p_str := entry.path
 	// Direct `dsearch index` / `dsearch reindex` (force_ml) processes images inline immediately!
 	if s.force_ml && allow_heavy_ml && (file_changed || content_changed) {
@@ -142,12 +143,12 @@ fn (s &SyncService) sync_image_entry(entry &domain.FileEntry, title string, curr
 		} else {
 			none
 		}
-		prev := if p_str in img_cached { ?domain.CachedImage(img_cached[p_str]) } else { none }
+		prev := if p_str in img_meta { s.repo.load_image_cache_entry(p_str) } else { none }
 		s.process_single_image(entry, current_hash, emb_enabled, prev, tag_idx)!
 		return true
 	}
-	if ic := img_cached[p_str] {
-		if ic.mtime == entry.mtime && ic.size == entry.size {
+	if im := img_meta[p_str] {
+		if im.mtime == entry.mtime && im.size == entry.size {
 			if !content_changed {
 				return false
 			}
@@ -155,18 +156,20 @@ fn (s &SyncService) sync_image_entry(entry &domain.FileEntry, title string, curr
 				unsafe { (*pending_images)++ }
 				return false
 			}
-			body := domain.format_image_body(&ic)
-			mut doc_entry := *entry
-			doc_entry.entry_kind = 'image'
-			s.repo.upsert_document(&doc_entry, title, body, body.len > 0, current_hash)!
-			if allow_heavy_ml && emb_enabled && !spawn_images {
-				if body.len > 0 {
-					s.embed_text(p_str, ml.chunk_plain_text(body), current_hash)
+			if ic := s.repo.load_image_cache_entry(p_str) {
+				body := domain.format_image_body(&ic)
+				mut doc_entry := *entry
+				doc_entry.entry_kind = 'image'
+				s.repo.upsert_document(&doc_entry, title, body, body.len > 0, current_hash)!
+				if allow_heavy_ml && emb_enabled && !spawn_images {
+					if body.len > 0 {
+						s.embed_text(p_str, ml.chunk_plain_text(body), current_hash)
+					}
+					s.embed_clip_vec(p_str, current_hash)
 				}
-				s.embed_clip_vec(p_str, current_hash)
+				unsafe { (*pending_images)++ }
+				return true
 			}
-			unsafe { (*pending_images)++ }
-			return true
 		}
 	}
 	unsafe { (*pending_images)++ }

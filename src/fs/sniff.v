@@ -12,6 +12,7 @@ import domain
 fn C.open(pathname &char, flags int, mode u32) int
 fn C.read(fd int, buf voidptr, count u64) i64
 fn C.close(fd int) int
+fn C.dsearch_sniff_is_text(buf &u8, n int) int
 
 pub const max_extract_bytes = u64(100 * 1024 * 1024)
 pub const max_text_chars = 1_000_000
@@ -93,18 +94,8 @@ pub fn sniff_file_kind(path string, size u64, notes &config.NotesIndexingConfig,
 		return .binary
 	}
 
-	// 2. UTF-8 / printable text heuristic (same strategy as git/ripgrep: zero NULs, <2% control bytes).
-	mut ctrl := 0
-	for i := 0; i < n; i++ {
-		b := buf[i]
-		if b == 0 {
-			return .binary
-		}
-		if b < 0x20 && b != `\t` && b != `\n` && b != `\r` && b != 0x0c {
-			ctrl++
-		}
-	}
-	if ctrl * 50 > n {
+	// 2. 32-wide AVX2 UTF-8 / printable text heuristic (zero NULs, <2% control bytes).
+	if C.dsearch_sniff_is_text(&buf[0], n) == 0 {
 		return .binary
 	}
 

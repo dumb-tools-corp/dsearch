@@ -19,10 +19,10 @@ pub mut:
 
 const image_drain_batch_limit = 8
 
-fn spawn_sync_worker(spawn_images bool, fast bool, recover bool) !&os.Process {
+fn spawn_sync_worker(spawn_images bool, verify bool, recover bool) !&os.Process {
 	mut args := ['sync', '--quiet']
-	if fast {
-		args << '--fast'
+	if verify {
+		args << '--verify'
 	}
 	if recover {
 		args << '--recover'
@@ -125,19 +125,19 @@ pub fn (mut w WatcherService) serve_forever() ! {
 		}
 
 		if !worker_running {
-			mut do_spawn, mut fast, mut do_recover, mut label := false, true, false, ''
+			mut do_spawn, mut verify, mut do_recover, mut label := false, false, false, ''
 			if startup_pending && now_ms >= startup_sync_at_ms {
 				startup_pending, has_dirty, last_event_ms = false, false, 0
-				do_spawn, fast, do_recover, label = true, true, true, 'startup'
+				do_spawn, verify, do_recover, label = true, false, true, 'startup'
 			} else if queued_full {
 				queued_full, has_dirty, last_event_ms = false, false, 0
-				do_spawn, fast, do_recover, label = true, false, false, 'reconcile'
+				do_spawn, verify, do_recover, label = true, true, false, 'reconcile'
 			} else if has_dirty && last_event_ms > 0 && (now_ms - last_event_ms) >= debounce_ms {
 				has_dirty, last_event_ms = false, 0
-				do_spawn, fast, do_recover, label = true, true, false, 'incremental'
+				do_spawn, verify, do_recover, label = true, false, false, 'incremental'
 			}
 			if do_spawn {
-				if p := spawn_sync_worker(w.spawn_images, fast, do_recover) {
+				if p := spawn_sync_worker(w.spawn_images, verify, do_recover) {
 					worker = p
 					worker_running = true
 					last_drain_pending = -1
@@ -153,7 +153,7 @@ pub fn (mut w WatcherService) serve_forever() ! {
 				needs_img_drain := w.spawn_images && w.cfg.settings.indexing.images.enabled
 					&& !guard.paused && (q.image_pending > 0 || q.image_embed_pending > 0)
 				if needs_sync_drain {
-					if p := spawn_sync_worker(w.spawn_images, true, false) {
+					if p := spawn_sync_worker(w.spawn_images, false, false) {
 						worker = p
 						worker_running = true
 						last_drain_pending = q.total()

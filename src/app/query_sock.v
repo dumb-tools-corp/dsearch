@@ -20,20 +20,30 @@ pub:
 	with_previews bool
 }
 
+@[manualfree]
 fn read_line_conn(mut conn unix.StreamConn) !string {
-	mut sb := strings.new_builder(256)
-	mut buf := []u8{len: 4096}
+	mut sb := strings.new_builder(512)
+	mut buf := [4096]u8{}
+	mut view := unsafe { (&u8(&buf[0])).vbytes(4096) }
 	for {
-		n := conn.read(mut buf) or { break }
+		n := conn.read(mut view) or { break }
 		if n <= 0 {
 			break
 		}
-		chunk := buf[..n].bytestr()
-		if nl := chunk.index('\n') {
-			sb.write_string(chunk[..nl])
+		mut nl := -1
+		for i := 0; i < n; i++ {
+			if buf[i] == `\n` {
+				nl = i
+				break
+			}
+		}
+		if nl >= 0 {
+			if nl > 0 {
+				sb.write(view[..nl]) or {}
+			}
 			break
 		}
-		sb.write_string(chunk)
+		sb.write(view[..n]) or {}
 	}
 	return sb.str()
 }
@@ -54,7 +64,13 @@ pub fn query_via_daemon(sock_path string, req &QueryRequest) ?[]domain.SearchHit
 	if line.len == 0 {
 		return none
 	}
-	return json2.decode[[]domain.SearchHit](line) or { return none }
+	mut hits := json2.decode[[]domain.SearchHit](line) or { return none }
+	for mut h in hits {
+		if h.explain.channels.len > 0 || h.explain.final_score > 0.0 {
+			h.has_explain = true
+		}
+	}
+	return hits
 }
 
 // Background Unix-socket server inside `dsearch daemon`: keeps MiniLM warm in RAM
@@ -74,7 +90,7 @@ pub fn serve_query_socket(cfg &config.AppConfig) {
 	mut repo_open := false
 	mut repo := store.SqliteIndexRepository{}
 	mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed, cfg.settings.models.ocr_handwriting,
-		2)
+		4)
 	defer {
 		engine.free()
 		if repo_open {

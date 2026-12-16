@@ -107,7 +107,8 @@ fn parse_search_opts(args []string, default_limit int) !SearchOpts {
 			}
 			else {
 				if a.starts_with('--limit=') {
-					opts.limit = a.all_after('--limit=').int()
+					val := a.all_after('--limit=').int()
+					opts.limit = if val < 1 { 1 } else { val }
 				} else if a.starts_with('--mode=') {
 					opts.mode = a.all_after('--mode=')
 				} else if a.starts_with('--type=') {
@@ -160,7 +161,8 @@ fn print_human_hits(hits []domain.SearchHit, query_text string, explain bool, us
 		}
 		println('')
 	}
-	summary := '${hits.len} results in ${elapsed_ms} ms'
+	noun := if hits.len == 1 { 'result' } else { 'results' }
+	summary := '${hits.len} ${noun} in ${elapsed_ms} ms'
 	println(if use_color { '${ansi_dim}${summary}${ansi_reset}' } else { summary })
 }
 
@@ -181,6 +183,16 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 			return
 		}
 		return err
+	}
+
+	if opts.mode !in ['all', 'files', 'content'] {
+		return error('invalid --mode: ${opts.mode} (expected: all, files, content)')
+	}
+	if opts.image_path.len > 0 {
+		resolved_img := config.expand_home(opts.image_path, os.getenv_opt('HOME') or { '' })
+		if !os.is_file(resolved_img) {
+			return error('image file not found: ${opts.image_path}')
+		}
 	}
 
 	started := time.now()
