@@ -9,106 +9,52 @@ struct LayoutItem {
 	text   string
 }
 
-struct LinePiece {
-	x_left f64
-	text   string
-}
-
 pub fn format_markdown(boxes []OcrBox) string {
-	if boxes.len == 0 {
-		return ''
-	}
-	mut items := []LayoutItem{}
+	mut items := []LayoutItem{cap: boxes.len}
 	for b in boxes {
 		trimmed := b.text.trim_space()
 		if trimmed.len == 0 || b.box_pts.len == 0 {
 			continue
 		}
-		mut y_top := math.inf(1)
-		mut y_bot := math.inf(-1)
-		mut x_left := math.inf(1)
+		mut y_top, mut y_bot, mut x_left := math.inf(1), math.inf(-1), math.inf(1)
 		for pt in b.box_pts {
-			if pt[1] < y_top {
-				y_top = pt[1]
-			}
-			if pt[1] > y_bot {
-				y_bot = pt[1]
-			}
-			if pt[0] < x_left {
-				x_left = pt[0]
-			}
+			y_top = math.min(y_top, pt[1])
+			y_bot = math.max(y_bot, pt[1])
+			x_left = math.min(x_left, pt[0])
 		}
-		height := if y_bot - y_top > 1.0 { y_bot - y_top } else { 1.0 }
 		items << LayoutItem{
-			y_top: y_top
+			y_top:  y_top
 			x_left: x_left
-			height: height
-			text: trimmed
+			height: math.max(y_bot - y_top, 1.0)
+			text:   trimmed
 		}
 	}
-
+	if items.len == 0 {
+		return ''
+	}
 	items.sort_with_compare(fn (a &LayoutItem, b &LayoutItem) int {
-		if a.y_top < b.y_top {
-			return -1
+		if a.y_top != b.y_top {
+			return if a.y_top < b.y_top { -1 } else { 1 }
 		}
-		if a.y_top > b.y_top {
-			return 1
-		}
-		if a.x_left < b.x_left {
-			return -1
-		}
-		if a.x_left > b.x_left {
-			return 1
-		}
-		return 0
+		return if a.x_left < b.x_left { -1 } else if a.x_left > b.x_left { 1 } else { 0 }
 	})
 
 	mut lines := []string{}
-	mut current_line := []LinePiece{}
-	mut has_y := false
-	mut current_y := 0.0
-	mut current_h := 1.0
-
-	for item in items {
-		max_h := if current_h > item.height { current_h } else { item.height }
-		if !has_y {
-			has_y = true
-			current_y = item.y_top
-			current_h = item.height
-			current_line << LinePiece{
-				x_left: item.x_left
-				text: item.text
-			}
-		} else if math.abs(item.y_top - current_y) <= max_h * 0.55 {
-			current_line << LinePiece{
-				x_left: item.x_left
-				text: item.text
-			}
+	mut cur := [items[0]]
+	mut cur_y, mut cur_h := items[0].y_top, items[0].height
+	for item in items[1..] {
+		if math.abs(item.y_top - cur_y) <= math.max(cur_h, item.height) * 0.55 {
+			cur << item
 		} else {
-			current_line.sort(a.x_left < b.x_left)
-			mut words := []string{cap: current_line.len}
-			for piece in current_line {
-				words << piece.text
-			}
-			lines << words.join(' ')
-			current_line.clear()
-			current_y = item.y_top
-			current_h = item.height
-			current_line << LinePiece{
-				x_left: item.x_left
-				text: item.text
-			}
+			cur.sort(a.x_left < b.x_left)
+			lines << cur.map(it.text).join(' ')
+			cur = [item]
+			cur_y, cur_h = item.y_top, item.height
 		}
 	}
-
-	if current_line.len > 0 {
-		current_line.sort(a.x_left < b.x_left)
-		mut words := []string{cap: current_line.len}
-		for piece in current_line {
-			words << piece.text
-		}
-		lines << words.join(' ')
+	if cur.len > 0 {
+		cur.sort(a.x_left < b.x_left)
+		lines << cur.map(it.text).join(' ')
 	}
-
 	return lines.join('\n\n')
 }

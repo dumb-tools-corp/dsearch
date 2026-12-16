@@ -2,16 +2,16 @@ module domain
 
 import os
 
-pub const image_exts = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp']
-
 pub struct FileEntry {
 pub mut:
-	path   string
-	mtime  i64
-	size   u64
-	is_dir bool
-	dev    u64
-	ino    u64
+	path       string
+	mtime      i64
+	size       u64
+	is_dir     bool
+	dev        u64
+	ino        u64
+	pinned     bool
+	entry_kind string
 }
 
 pub struct CachedImage {
@@ -20,21 +20,21 @@ pub mut:
 	mtime        i64
 	size         u64
 	ocr_text     string
+	meta_text    string
+	tags_text    string
 	caption_text string
 }
 
 pub struct EmbeddedChunk {
 pub mut:
 	chunk_index i64
-	page_no     int // 0 means None (1-based page number when > 0)
+	page_no     int
 	snippet     string
 	vector      []f32
 }
 
 pub struct ScoreBreakdown {
 pub mut:
-	tfidf_cosine        f64
-	tfidf_points        f64
 	bm25_raw            f64
 	bm25_points         f64
 	and_bonus           f64
@@ -60,8 +60,8 @@ pub mut:
 	phrase      bool
 	snippet     string
 	is_dir      bool @[json: 'isDir']
-	page        int  // 0 = none
-	line        int  // 0 = none
+	page        int
+	line        int
 	preview     string
 	mtime       i64
 	size        u64
@@ -71,24 +71,19 @@ pub mut:
 
 pub struct IndexStats {
 pub mut:
-	indexed_files      int
-	indexed_images     int
-	captioned_images   int
-	ocr_images         int
-	image_sync_running bool
-	posting_rows       int
-	idf_terms          int
-	db_bytes           u64
+	indexed_files  int
+	indexed_images int
+	ocr_images     int
+	db_bytes       u64
 }
 
 pub struct SyncSummary {
 pub mut:
-	total                int
-	updated              int
-	moved                int
-	removed              int
-	pending_images       int
-	image_worker_started bool
+	total          int
+	updated        int
+	moved          int
+	removed        int
+	pending_images int
 }
 
 pub struct OcrBox {
@@ -100,26 +95,64 @@ pub mut:
 
 pub fn file_ext_lower(path string) string {
 	ext := os.file_ext(path)
-	if ext.len <= 1 {
-		return ''
-	}
-	return ext[1..].to_lower()
+	return if ext.len <= 1 { '' } else { ext[1..].to_lower() }
 }
 
+// Fast extension hint for UI/filter classification; real indexing uses magic-byte content sniffing.
 pub fn is_image_extension(path string) bool {
-	ext := file_ext_lower(path)
-	return ext in image_exts
+	return file_ext_lower(path) in ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp']
 }
 
-pub fn compose_image_body(caption_text string, ocr_text string) string {
-	mut parts := []string{cap: 2}
-	cap := caption_text.trim_space()
-	ocr := ocr_text.trim_space()
-	if cap.len > 0 {
-		parts << '[Caption] ${cap}'
+pub fn resolve_entry_kind(path string, is_dir bool, has_body bool, stored_kind string) string {
+	if is_dir {
+		return 'dir'
 	}
-	if ocr.len > 0 {
-		parts << '[OCR] ${ocr}'
+	if stored_kind.len > 0 {
+		return stored_kind
+	}
+	ext := file_ext_lower(path)
+	if ext in ['ics', 'ical', 'ifb'] {
+		return 'event'
+	}
+	if ext in ['vcf', 'vcard'] {
+		return 'contact'
+	}
+	if ext in ['scrvn', 'xopp', 'rnote', 'svgz'] {
+		return 'note'
+	}
+	if is_image_extension(path) {
+		return 'image'
+	}
+	return if has_body { 'doc' } else { 'file' }
+}
+
+pub fn format_image_body(ic &CachedImage) string {
+	mut parts := []string{}
+	if ic.ocr_text.trim_space().len > 0 {
+		parts << '[OCR] ${ic.ocr_text.trim_space()}'
+	}
+	if ic.meta_text.trim_space().len > 0 {
+		parts << '[Meta] ${ic.meta_text.trim_space()}'
+	}
+	if ic.tags_text.trim_space().len > 0 {
+		parts << '[Tags] ${ic.tags_text.trim_space()}'
+	}
+	if ic.caption_text.trim_space().len > 0 {
+		parts << '[Caption] ${ic.caption_text.trim_space()}'
 	}
 	return parts.join('\n')
+}
+
+@[inline]
+pub fn hex_nibble(c u8) int {
+	if c >= `0` && c <= `9` {
+		return int(c - `0`)
+	}
+	if c >= `a` && c <= `f` {
+		return int(c - `a`) + 10
+	}
+	if c >= `A` && c <= `F` {
+		return int(c - `A`) + 10
+	}
+	return -1
 }

@@ -3,18 +3,17 @@ module store
 @[table: 'files']
 pub struct FileRow {
 pub mut:
-	path   string @[primary]
-	mtime  i64
-	size   i64
-	is_dir int @[sql_type: 'INTEGER DEFAULT 0']
-}
-
-@[table: 'inode_map']
-pub struct InodeMapRow {
-pub mut:
-	path string @[primary]
-	dev  i64
-	ino  i64
+	path         string @[primary]
+	name_lower   string @[sql_type: "TEXT DEFAULT ''"]
+	mtime        i64
+	size         i64
+	is_dir       int    @[sql_type: 'INTEGER DEFAULT 0']
+	dev          i64    @[sql_type: 'INTEGER DEFAULT 0']
+	ino          i64    @[sql_type: 'INTEGER DEFAULT 0']
+	has_body     int    @[sql_type: 'INTEGER DEFAULT 0']
+	content_hash string @[sql_type: "TEXT DEFAULT ''"]
+	pinned       int    @[sql_type: 'INTEGER DEFAULT 0']
+	entry_kind   string @[sql_type: "TEXT DEFAULT ''"]
 }
 
 @[table: 'files_fts']
@@ -25,38 +24,6 @@ pub mut:
 	body  string
 }
 
-@[table: 'doc_terms']
-@[unique_key: 'path, term']
-pub struct DocTermRow {
-pub mut:
-	path string
-	term string
-	tf_w f64
-}
-
-@[table: 'term_postings']
-@[unique_key: 'term, path']
-pub struct TermPostingRow {
-pub mut:
-	term   string
-	path   string
-	weight f64
-}
-
-@[table: 'idf_stats']
-pub struct IdfStatRow {
-pub mut:
-	term string @[primary]
-	idf  f64
-}
-
-@[table: 'doc_meta']
-pub struct DocMetaRow {
-pub mut:
-	path     string @[primary]
-	has_body int
-}
-
 @[table: 'image_cache']
 pub struct ImageCacheRow {
 pub mut:
@@ -64,43 +31,22 @@ pub mut:
 	mtime        i64
 	size         i64
 	ocr_text     string @[sql_type: "TEXT DEFAULT ''"]
+	meta_text    string @[sql_type: "TEXT DEFAULT ''"]
+	tags_text    string @[sql_type: "TEXT DEFAULT ''"]
 	caption_text string @[sql_type: "TEXT DEFAULT ''"]
-}
-
-@[table: 'content_hashes']
-pub struct ContentHashRow {
-pub mut:
-	path         string @[primary]
-	content_hash string
-	size         i64
-	mtime        i64
 }
 
 @[table: 'pdf_pages']
 @[unique_key: 'path, page_no']
 pub struct PdfPageRow {
 pub mut:
+	id           int @[primary; serial]
 	path         string
 	page_no      int
 	content_hash string @[sql_type: "TEXT DEFAULT ''"]
+	page_hash    string @[sql_type: "TEXT DEFAULT ''"]
 	body         string @[sql_type: "TEXT DEFAULT ''"]
 	preview_path string @[sql_type: "TEXT DEFAULT ''"]
-}
-
-@[table: 'pdf_pages_fts']
-pub struct PdfPageFtsRow {
-pub mut:
-	path    string
-	page_no int
-	body    string
-}
-
-@[table: 'pdf_pages_trigram']
-pub struct PdfPageTrigramRow {
-pub mut:
-	path    string
-	page_no int
-	body    string
 }
 
 @[table: 'embedding_vectors']
@@ -117,17 +63,6 @@ pub mut:
 	vector       string @[sql_select: 'hex(vector)'; sql_type: 'BLOB']
 	content_hash string
 	updated_at   i64 @[sql_type: 'INTEGER DEFAULT (unixepoch())']
-}
-
-@[table: 'worker_metrics']
-pub struct WorkerMetricRow {
-pub mut:
-	metric_id   int @[primary; serial]
-	task        string
-	duration_ms i64
-	rss_bytes   i64
-	items       int
-	created_at  i64 @[default: '(unixepoch())']
 }
 
 @[table: 'model_jobs']

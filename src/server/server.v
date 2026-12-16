@@ -13,38 +13,32 @@ fn (h ServerHandler) handle(req Request) Response {
 			.content_type: 'text/plain'
 		})
 	}
-
-	match req.url {
-		'/' {
-			res.status_code = 200
-			res.body = 'dsearch - From V'
-		}
-		else {
-			res.status_code = 404
-			res.body = 'Your lost\n'
-		}
+	if req.url == '/' {
+		res.status_code = 200
+		res.body = 'dsearch - From V'
+	} else {
+		res.status_code = 404
+		res.body = 'Not found\n'
 	}
 	return res
 }
 
-fn get_local_ip() !string {
+pub fn get_server_addr() !string {
 	mut conn := net.dial_udp('8.8.8.8:80')!
 	defer {
 		conn.close() or {}
 	}
-	addr := net.addr_from_socket_handle(conn.sock.handle)
-	return addr.str().all_before_last(':')
+	ip := net.addr_from_socket_handle(conn.sock.handle).str().all_before_last(':')
+	return 'http://${ip}:${port}'
 }
 
 pub fn start_server() {
+	if addr := get_server_addr() {
+		println('Server started at: ${addr}')
+	}
 	mut s := Server{
 		addr:    ':${port}'
 		handler: ServerHandler{}
 	}
 	s.listen_and_serve()
-}
-
-pub fn get_server_addr() !string {
-	ip := get_local_ip()!
-	return 'http://${ip}:${port}'
 }

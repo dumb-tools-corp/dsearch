@@ -4,7 +4,7 @@ SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 SERVICE_NAME := dsearch-daemon.service
 
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -I/usr/include/stb
+CXXFLAGS ?= -O3 -march=native -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -I/usr/include/stb
 
 ORT_STATIC ?= $(firstword $(wildcard $(HOME)/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/libonnxruntime.a))
 ifneq ($(ORT_STATIC),)
@@ -27,16 +27,16 @@ else
 endif
 
 build: $(ML_LIB)
-	v -cc gcc -o dsearch src
+	v -cc gcc -cflags "-O3 -march=native" -o dsearch src
 
 release: $(ML_LIB)
-	v -prod -cc gcc -o dsearch src
+	v -prod -cc gcc -cflags "-O3 -march=native" -o dsearch src
 
 run: build
 	./dsearch daemon
 
 test: $(ML_LIB)
-	v -cc gcc test src
+	v -cc gcc -cflags "-O3 -march=native" test src
 
 check: $(ML_LIB)
 	v -check src
@@ -66,9 +66,6 @@ service: install
 		'ExecStart=%h/.local/bin/dsearch daemon' \
 		'Restart=on-failure' \
 		'RestartSec=5' \
-		'Nice=19' \
-		'IOSchedulingClass=idle' \
-		'CPUQuota=50%' \
 		'MemoryHigh=1280M' \
 		'MemoryMax=1536M' \
 		'MemorySwapMax=256M' \
@@ -88,7 +85,7 @@ clean:
 	rm -f dsearch cpp/ml_ffi.o $(ML_LIB)
 
 help:
-	@echo "dsearch (0.2.5) commands:"
+	@echo "dsearch (0.2.8) commands:"
 	@echo "  make             Run checks, tests and development build"
 	@echo "  make build       Development build"
 	@echo "  make release     Optimised production build"

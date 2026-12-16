@@ -10,3 +10,6 @@ cpp/*.a
 
 # local build artifact
 /src/src
+
+# Rust/Cargo artifacts (if switching from main)
+/target/

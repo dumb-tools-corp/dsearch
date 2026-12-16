@@ -17,6 +17,7 @@ struct C.DsearchStatNs {
 
 fn C.dsearch_lstat_ns(path &char, out &C.DsearchStatNs) int
 
+@[heap]
 pub struct WalkDirScanner {
 	roots                []string
 	excluded_directories map[string]bool

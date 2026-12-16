@@ -5,13 +5,18 @@ import time
 import domain
 import ml
 
-pub fn desktop_notify(title string, body string, urgency string) {
-	bin := os.find_abs_path_of_executable('notify-send') or { return }
-	mut p := os.new_process(bin)
-	p.set_args(['-u', urgency, '-a', 'dsearch OCR', '-i', 'accessories-character-map', title, body])
+fn run_cmd(bin string, args []string) {
+	path := os.find_abs_path_of_executable(bin) or { return }
+	mut p := os.new_process(path)
+	p.set_args(args)
 	p.run()
 	p.wait()
 	p.close()
+}
+
+pub fn desktop_notify(title string, body string, urgency string) {
+	run_cmd('notify-send', ['-u', urgency, '-a', 'dsearch OCR', '-i', 'accessories-character-map',
+		title, body])
 }
 
 fn copy_to_clipboard(text string) ! {
@@ -29,47 +34,28 @@ fn copy_to_clipboard(text string) ! {
 	}
 }
 
-fn focus_and_paste(window_addr string) {
-	if hbin := os.find_abs_path_of_executable('hyprctl') {
-		mut p := os.new_process(hbin)
-		p.set_args(['dispatch', 'focuswindow', 'address:${window_addr}'])
-		p.run()
-		p.wait()
-		p.close()
-	}
-	time.sleep(150 * time.millisecond)
-	if wbin := os.find_abs_path_of_executable('wtype') {
-		mut p := os.new_process(wbin)
-		p.set_args(['-M', 'ctrl', 'v', '-m', 'ctrl'])
-		p.run()
-		p.wait()
-		p.close()
-	}
-}
-
-pub fn ocr_file(engine &ml.MlEngine, path string, window_addr string, math_mode bool) ! {
+pub fn ocr_file(engine &ml.MlEngine, path string, window_addr string) ! {
 	if !os.is_file(path) {
 		msg := 'File not found: ${path}'
 		desktop_notify('OCR Failed', msg, 'critical')
 		return error(msg)
 	}
-	if math_mode {
-		return error('Texo GGUF formula OCR is not bundled in the V ONNX bridge yet')
-	}
-	boxes := engine.ocr_boxes(path, false)!
-	markdown := domain.format_markdown(boxes)
+	markdown := domain.format_markdown(engine.ocr_boxes(path, false)!)
 	if markdown.trim_space().len == 0 {
 		desktop_notify('OCR Warning', 'No text detected in image.', 'normal')
 		return
 	}
 	copy_to_clipboard(markdown)!
-	if window_addr.trim_space().len > 0 {
-		focus_and_paste(window_addr.trim_space())
+	addr := window_addr.trim_space()
+	if addr.len > 0 {
+		run_cmd('hyprctl', ['dispatch', 'focuswindow', 'address:${addr}'])
+		time.sleep(150 * time.millisecond)
+		run_cmd('wtype', ['-M', 'ctrl', 'v', '-m', 'ctrl'])
 	}
 	desktop_notify('OCR Complete', 'Copied OCR result to clipboard.', 'normal')
 }
 
-pub fn ocr_clipboard(engine &ml.MlEngine, clip_id string, window_addr string, math_mode bool) ! {
+pub fn ocr_clipboard(engine &ml.MlEngine, clip_id string, window_addr string) ! {
 	if clip_id.trim_space().len == 0 {
 		desktop_notify('OCR Failed', 'No clipboard ID provided.', 'critical')
 		return error('empty clip_id')
@@ -96,5 +82,5 @@ pub fn ocr_clipboard(engine &ml.MlEngine, clip_id string, window_addr string, ma
 	defer {
 		os.rm(tmp) or {}
 	}
-	ocr_file(engine, tmp, window_addr, math_mode)!
+	ocr_file(engine, tmp, window_addr)!
 }

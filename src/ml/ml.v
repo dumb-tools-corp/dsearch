@@ -38,14 +38,14 @@ struct C.DsearchOcrResultC {
 	error &char
 }
 
-fn C.dsearch_ml_new(models_dir &char, ocr_printed_dir &char, ocr_handwriting_dir &char, threads int, idle_timeout_secs u64) &C.DsearchMlCtx
+fn C.dsearch_ml_new(models_dir &char, ocr_printed_dir &char, ocr_handwriting_dir &char, threads int) &C.DsearchMlCtx
 fn C.dsearch_ml_free(ctx &C.DsearchMlCtx)
 fn C.dsearch_ml_embed_text(ctx &C.DsearchMlCtx, text &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_embed_clip_text(ctx &C.DsearchMlCtx, text &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_embed_clip_image(ctx &C.DsearchMlCtx, image_path &char, out_vec &f32, max_dims int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_ocr_boxes(ctx &C.DsearchMlCtx, image_path &char, handwriting int) C.DsearchOcrResultC
 fn C.dsearch_ml_free_ocr_result(res &C.DsearchOcrResultC)
-fn C.dsearch_ml_unload_idle(ctx &C.DsearchMlCtx) int
+fn C.dsearch_ml_caption_image(ctx &C.DsearchMlCtx, image_path &char, out_buf &char, out_cap int, err_buf &char, err_cap int) int
 fn C.dsearch_ml_force_unload_all(ctx &C.DsearchMlCtx) int
 fn C.dsearch_ml_force_unload_embeddings(ctx &C.DsearchMlCtx) int
 fn C.dsearch_ml_force_unload_ocr(ctx &C.DsearchMlCtx) int
@@ -112,15 +112,9 @@ pub fn split_with_overlap(text string, target_chars int, overlap_chars int, max_
 }
 
 pub fn chunk_plain_text(text string) []ChunkInput {
-	parts := split_with_overlap(text, chunk_target_chars, chunk_overlap_chars, max_chunks_per_doc)
-	mut out := []ChunkInput{cap: parts.len}
-	for p in parts {
-		out << ChunkInput{
-			page_no: 0
-			text: p
-		}
-	}
-	return out
+	return split_with_overlap(text, chunk_target_chars, chunk_overlap_chars, max_chunks_per_doc).map(ChunkInput{
+		text: it
+	})
 }
 
 pub fn chunk_paged_text(pages []fs.ExtractedPage) []ChunkInput {
@@ -133,22 +127,23 @@ pub fn chunk_paged_text(pages []fs.ExtractedPage) []ChunkInput {
 		for p in split_with_overlap(pg.body, chunk_target_chars, chunk_overlap_chars, rem) {
 			out << ChunkInput{
 				page_no: pg.page_no
-				text: p
+				text:    p
 			}
 		}
 	}
 	return out
 }
 
+@[heap]
 pub struct MlEngine {
 mut:
 	ctx &C.DsearchMlCtx = unsafe { nil }
 }
 
-pub fn new_ml_engine(models_dir string, ocr_printed string, ocr_handwriting string, threads int, idle_timeout_secs u64) MlEngine {
+pub fn new_ml_engine(models_dir string, ocr_printed string, ocr_handwriting string, threads int) MlEngine {
 	return MlEngine{
 		ctx: C.dsearch_ml_new(&char(models_dir.str), &char(ocr_printed.str), &char(ocr_handwriting.str),
-			threads, idle_timeout_secs)
+			threads)
 	}
 }
 
@@ -159,6 +154,13 @@ pub fn (mut e MlEngine) free() {
 	}
 }
 
+fn finish_embed(dims int, buf []f32, err_buf []u8) ![]f32 {
+	if dims <= 0 {
+		return error(unsafe { cstring_to_vstring(&char(err_buf.data)) })
+	}
+	return buf[..dims].clone()
+}
+
 pub fn (e &MlEngine) embed_document(text string) ![]f32 {
 	trimmed := text.trim_space()
 	if trimmed.len == 0 {
@@ -167,30 +169,23 @@ pub fn (e &MlEngine) embed_document(text string) ![]f32 {
 	input := domain.take_runes(trimmed, chunk_target_chars)
 	mut buf := []f32{len: 1024}
 	mut err_buf := []u8{len: 512}
-	dims := C.dsearch_ml_embed_text(e.ctx, &char(input.str), buf.data, buf.len, &char(err_buf.data),
-		err_buf.len)
-	if dims <= 0 {
-		return error(unsafe { cstring_to_vstring(&char(err_buf.data)) })
-	}
-	return buf[..dims].clone()
+	return finish_embed(C.dsearch_ml_embed_text(e.ctx, &char(input.str), buf.data, buf.len,
+		&char(err_buf.data), err_buf.len), buf, err_buf)
 }
 
 pub fn (e &MlEngine) embed_document_chunks(chunks []ChunkInput) ![]domain.EmbeddedChunk {
 	mut out := []domain.EmbeddedChunk{cap: chunks.len}
-	mut idx := i64(0)
 	for ch in chunks {
 		trimmed := ch.text.trim_space()
 		if trimmed.len == 0 {
 			continue
 		}
-		vec := e.embed_document(trimmed)!
 		out << domain.EmbeddedChunk{
-			chunk_index: idx
-			page_no: ch.page_no
-			snippet: domain.take_runes(trimmed, 240)
-			vector: vec
+			chunk_index: i64(out.len)
+			page_no:     ch.page_no
+			snippet:     domain.take_runes(trimmed, 240)
+			vector:      e.embed_document(trimmed)!
 		}
-		idx++
 	}
 	if out.len == 0 {
 		return error('cannot embed an empty document')
@@ -206,28 +201,19 @@ pub fn (e &MlEngine) embed_clip_text(text string) ![]f32 {
 	input := domain.take_runes(trimmed, 400)
 	mut buf := []f32{len: 1024}
 	mut err_buf := []u8{len: 512}
-	dims := C.dsearch_ml_embed_clip_text(e.ctx, &char(input.str), buf.data, buf.len, &char(err_buf.data),
-		err_buf.len)
-	if dims <= 0 {
-		return error(unsafe { cstring_to_vstring(&char(err_buf.data)) })
-	}
-	return buf[..dims].clone()
+	return finish_embed(C.dsearch_ml_embed_clip_text(e.ctx, &char(input.str), buf.data, buf.len,
+		&char(err_buf.data), err_buf.len), buf, err_buf)
 }
 
 pub fn (e &MlEngine) embed_image(image_path string) ![]f32 {
 	mut buf := []f32{len: 1024}
 	mut err_buf := []u8{len: 512}
-	dims := C.dsearch_ml_embed_clip_image(e.ctx, &char(image_path.str), buf.data, buf.len,
-		&char(err_buf.data), err_buf.len)
-	if dims <= 0 {
-		return error(unsafe { cstring_to_vstring(&char(err_buf.data)) })
-	}
-	return buf[..dims].clone()
+	return finish_embed(C.dsearch_ml_embed_clip_image(e.ctx, &char(image_path.str), buf.data,
+		buf.len, &char(err_buf.data), err_buf.len), buf, err_buf)
 }
 
 pub fn (e &MlEngine) ocr_boxes(image_path string, handwriting bool) ![]domain.OcrBox {
-	hw := if handwriting { 1 } else { 0 }
-	mut res := C.dsearch_ml_ocr_boxes(e.ctx, &char(image_path.str), hw)
+	mut res := C.dsearch_ml_ocr_boxes(e.ctx, &char(image_path.str), if handwriting { 1 } else { 0 })
 	defer {
 		C.dsearch_ml_free_ocr_result(&res)
 	}
@@ -243,29 +229,25 @@ pub fn (e &MlEngine) ocr_boxes(image_path string, handwriting bool) ![]domain.Oc
 		}
 		out << domain.OcrBox{
 			box_pts: [[b.x0, b.y0]!, [b.x1, b.y1]!, [b.x2, b.y2]!, [b.x3, b.y3]!]
-			text: txt
-			score: b.score
+			text:    txt
+			score:   b.score
 		}
 	}
 	return out
 }
 
-pub fn (e &MlEngine) batch_ocr_text(paths []string) map[string]string {
-	mut out := map[string]string{}
-	for p in paths {
-		if boxes := e.ocr_boxes(p, false) {
-			mut lines := []string{cap: boxes.len}
-			for b in boxes {
-				lines << b.text
-			}
-			out[p] = lines.join('\n')
-		}
+pub fn (e &MlEngine) caption_image(image_path string) !string {
+	if e.ctx == unsafe { nil } {
+		return error('ML context is not initialized')
 	}
-	return out
-}
-
-pub fn (e &MlEngine) unload_idle() int {
-	return C.dsearch_ml_unload_idle(e.ctx)
+	mut out_buf := []u8{len: 512}
+	mut err_buf := []u8{len: 256}
+	n := C.dsearch_ml_caption_image(e.ctx, &char(image_path.str), &char(out_buf.data), 512,
+		&char(err_buf.data), 256)
+	if n < 0 {
+		return error(unsafe { cstring_to_vstring(&char(err_buf.data)) })
+	}
+	return out_buf[..n].bytestr().trim_space()
 }
 
 pub fn (e &MlEngine) force_unload_all() int {

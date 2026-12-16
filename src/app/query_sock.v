@@ -1,0 +1,130 @@
+module app
+
+import json2
+import net.unix
+import os
+import strings
+import time
+import config
+import domain
+import ml
+import store
+
+pub struct QueryRequest {
+pub:
+	raw_query     string
+	limit         int
+	mode          string
+	semantic      bool
+	image_path    string
+	with_previews bool
+}
+
+fn read_line_conn(mut conn unix.StreamConn) !string {
+	mut sb := strings.new_builder(256)
+	mut buf := []u8{len: 4096}
+	for {
+		n := conn.read(mut buf) or { break }
+		if n <= 0 {
+			break
+		}
+		chunk := buf[..n].bytestr()
+		if nl := chunk.index('\n') {
+			sb.write_string(chunk[..nl])
+			break
+		}
+		sb.write_string(chunk)
+	}
+	return sb.str()
+}
+
+// Fast client call to the warm daemon Unix socket (~10-18ms for full hybrid semantic search!).
+pub fn query_via_daemon(sock_path string, req &QueryRequest) ?[]domain.SearchHit {
+	if !os.exists(sock_path) {
+		return none
+	}
+	mut conn := unix.connect_stream(sock_path) or { return none }
+	defer {
+		conn.close() or {}
+	}
+	conn.set_read_timeout(3 * time.second)
+	conn.set_write_timeout(1 * time.second)
+	conn.write_string(json2.encode(req) + '\n') or { return none }
+	line := read_line_conn(mut conn) or { return none }
+	if line.len == 0 {
+		return none
+	}
+	return json2.decode[[]domain.SearchHit](line) or { return none }
+}
+
+// Background Unix-socket server inside `dsearch daemon`: keeps MiniLM warm in RAM
+// while actively queried (~4ms inference) and auto-unloads after 5 min idle (~10MB RSS).
+pub fn serve_query_socket(cfg &config.AppConfig) {
+	os.rm(cfg.query_sock_path) or {}
+	mut listener := unix.listen_stream(cfg.query_sock_path) or {
+		eprintln('dsearch: query socket listen failed: ${err}')
+		return
+	}
+	defer {
+		listener.close() or {}
+		os.rm(cfg.query_sock_path) or {}
+	}
+	listener.set_accept_timeout(2 * time.second)
+
+	mut repo_open := false
+	mut repo := store.SqliteIndexRepository{}
+	mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed, cfg.settings.models.ocr_handwriting,
+		2)
+	defer {
+		engine.free()
+		if repo_open {
+			repo.close()
+		}
+	}
+
+	mut last_query_sec := unix_now()
+	mut models_loaded := false
+
+	for daemon_is_running() {
+		mut conn := listener.accept() or {
+			if models_loaded && unix_now() - last_query_sec >= 300 {
+				engine.force_unload_all()
+				trim_process_heap()
+				models_loaded = false
+			}
+			continue
+		}
+		if !repo_open && os.is_file(cfg.db_path) {
+			if r := store.open_repo_readonly(cfg.db_path) {
+				repo = r
+				repo_open = true
+			}
+		}
+		if repo_open {
+			handle_query_conn(mut conn, cfg, &repo, &engine)
+			last_query_sec = unix_now()
+			models_loaded = true
+		}
+		conn.close() or {}
+	}
+}
+
+fn handle_query_conn(mut conn unix.StreamConn, cfg &config.AppConfig, repo &store.SqliteIndexRepository, engine &ml.MlEngine) {
+	conn.set_read_timeout(2 * time.second)
+	line := read_line_conn(mut conn) or { return }
+	req := json2.decode[QueryRequest](line) or { return }
+	qsvc := QueryService{
+		repo: repo
+		ml:   engine
+	}
+	mut hits := if req.image_path.len > 0 {
+		qsvc.search_image(req.image_path, req.limit) or { []domain.SearchHit{} }
+	} else {
+		parsed := domain.parse_query(req.raw_query)
+		qsvc.search_parsed(&parsed, req.limit, req.mode, req.semantic) or { []domain.SearchHit{} }
+	}
+	if req.with_previews {
+		populate_hit_previews(mut hits, cfg)
+	}
+	conn.write_string(json2.encode(hits) + '\n') or {}
+}
