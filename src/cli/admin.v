@@ -4,6 +4,7 @@ import json2
 import os
 import app
 import config
+import fs
 import ml
 import store
 
@@ -101,6 +102,7 @@ pub fn run_doctor(cfg &config.AppConfig, _ []string) ! {
 		println('  root ${home_short(r)}: ${if os.is_dir(r) { 'OK' } else { 'MISSING' }}')
 	}
 	println('\n[tools]')
+	println('  PDFium (in-process): ${if fs.pdfium_available() { 'OK (active, zero Poppler subprocesses)' } else { 'not found (using Poppler fallback)' }}')
 	for bin in ['pdfinfo', 'pdftotext', 'pdftoppm', 'pdfimages', cfg.settings.indexing.notes.binary,
 		'wl-copy', 'cliphist'] {
 		if found := config.resolve_executable(bin) {
@@ -121,6 +123,7 @@ pub fn run_doctor(cfg &config.AppConfig, _ []string) ! {
 	println('  MiniLM-L6-v2 text:   ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'text-minilm')))}')
 	println('  CLIP ViT-B/32 text:  ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-text')))}')
 	println('  CLIP ViT-B/32 image: ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-image')))}')
+	println('  Captioner (optional):${check(os.is_dir(os.join_path(cfg.models_dir, 'caption')))}')
 
 	println('\n[database]')
 	if !os.is_file(cfg.db_path) {

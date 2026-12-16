@@ -5,6 +5,19 @@ import x.json2
 import config
 import domain
 
+#flag -I@VMODROOT/cpp
+#include "pdf_ffi.h"
+
+fn C.dsearch_pdf_available() int
+fn C.dsearch_pdf_extract_all_pages(path &char, max_pages int, out_page_count &int) &char
+fn C.dsearch_pdf_render_page_png(path &char, page_no int, max_dim int, out_png &char) int
+fn C.dsearch_pdf_extract_page_images(path &char, page_no int, out_dir &char, min_dim int, max_images int) int
+fn C.dsearch_pdf_free(p voidptr)
+
+pub fn pdfium_available() bool {
+	return C.dsearch_pdf_available() != 0
+}
+
 pub struct ExtractedPage {
 pub mut:
 	page_no   int
@@ -60,6 +73,13 @@ pub fn (e &CompositeTextExtractor) extract_text(path string, size u64) string {
 	}
 	return match e.classify(path, size) {
 		.pdf {
+			mut cnt := 0
+			raw := C.dsearch_pdf_extract_all_pages(&char(path.str), 500, &cnt)
+			if raw != unsafe { nil } {
+				txt := unsafe { cstring_to_vstring(raw) }
+				C.dsearch_pdf_free(raw)
+				return domain.take_runes(txt.replace('\x0c', '\n\n'), max_text_chars)
+			}
 			domain.take_runes(run_cmd_stdout('pdftotext', ['-q', '-enc', 'UTF-8', path, '-']) or { '' },
 				max_text_chars)
 		}
@@ -103,6 +123,17 @@ fn split_formfeed_pages(extracted string, count int, trim bool) []ExtractedPage 
 }
 
 pub fn extract_pdf_pages(path string, max_pages int) []ExtractedPage {
+	lim := if max_pages < 1 { 1 } else if max_pages > 5_000 { 5_000 } else { max_pages }
+	// Fast path: in-process PDFium (zero subprocesses, works identically on Linux/macOS/Windows!).
+	mut pdf_cnt := 0
+	raw := C.dsearch_pdf_extract_all_pages(&char(path.str), lim, &pdf_cnt)
+	if raw != unsafe { nil } {
+		txt := unsafe { cstring_to_vstring(raw) }
+		C.dsearch_pdf_free(raw)
+		if pdf_cnt > 0 {
+			return split_formfeed_pages(txt, pdf_cnt, false)
+		}
+	}
 	info_text := run_cmd_stdout('pdfinfo', [path]) or { return [] }
 	mut page_count := 0
 	for line in info_text.split_into_lines() {
@@ -114,7 +145,6 @@ pub fn extract_pdf_pages(path string, max_pages int) []ExtractedPage {
 	if page_count <= 0 {
 		return []
 	}
-	lim := if max_pages < 1 { 1 } else if max_pages > 5_000 { 5_000 } else { max_pages }
 	n := if page_count < lim { page_count } else { lim }
 	extracted := run_cmd_stdout('pdftotext', ['-q', '-enc', 'UTF-8', '-layout', '-f', '1', '-l',
 		'${n}', path, '-']) or { return [] }
@@ -135,17 +165,23 @@ pub fn extract_note_pages_with_bin(path string, note_bin_name string, max_pages 
 	return split_formfeed_pages(extracted, n, true)
 }
 
-// Extract embedded images from a specific PDF page via Poppler `pdfimages` (min 128x128).
+// Extract embedded images from a specific PDF page (PDFium in-process first, Poppler `pdfimages` fallback).
 pub fn extract_pdf_page_images(path string, page_no int, state_dir string) []string {
-	if page_no < 1 || config.resolve_executable('pdfimages') == none {
+	if page_no < 1 {
 		return []
 	}
 	key := preview_cache_key(path) or { return [] }
 	dir := os.join_path(state_dir, 'pdf-images', '${key}-p${page_no}')
 	os.mkdir_all(dir) or { return [] }
-	prefix := os.join_path(dir, 'img')
-	if !run_cmd_status('pdfimages', ['-png', '-f', '${page_no}', '-l', '${page_no}', path, prefix]) {
-		return []
+	pdfium_n := C.dsearch_pdf_extract_page_images(&char(path.str), page_no, &char(dir.str), 128, 4)
+	if pdfium_n < 0 {
+		if config.resolve_executable('pdfimages') == none {
+			return []
+		}
+		prefix := os.join_path(dir, 'img')
+		if !run_cmd_status('pdfimages', ['-png', '-f', '${page_no}', '-l', '${page_no}', path, prefix]) {
+			return []
+		}
 	}
 	mut imgs := []string{}
 	for name in os.ls(dir) or { return [] } {
@@ -170,6 +206,10 @@ pub fn render_pdf_page(path string, page_no int, preview_root string) ?string {
 	os.mkdir_all(dir) or { return none }
 	output := os.join_path(dir, 'page-${page_no}.png')
 	if os.is_file(output) {
+		return output
+	}
+	if C.dsearch_pdf_render_page_png(&char(path.str), page_no, 900, &char(output.str)) != 0
+		&& os.is_file(output) {
 		return output
 	}
 	ok := run_cmd_status('pdftoppm', ['-f', '${page_no}', '-l', '${page_no}', '-singlefile',

@@ -1,6 +1,6 @@
 # dsearch architecture
 
-`dsearch` (v0.2.5) is a local-first indexing and hybrid retrieval engine implemented in **V** (`src/`) with a minimal **C++17 ONNX Runtime** FFI bridge (`cpp/`). It works independently of any desktop shell or browser. The CLI and background `inotify` daemon share one SQLite index, configuration file, and local ML pipeline.
+dsearch is a local-first indexing and hybrid retrieval engine implemented in **V** (`src/`) with a minimal **C++17 ONNX Runtime** FFI bridge (`cpp/`). It works independently of any desktop shell or browser. The CLI and background `inotify` daemon share one SQLite index, configuration file, and local ML pipeline.
 
 ## System overview
 

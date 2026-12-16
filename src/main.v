@@ -15,6 +15,7 @@ fn print_help() {
 	println('  reindex         Rebuild a file, folder, or interactive `folder` picker')
 	println('  remove          Remove a file or folder from the index')
 	println('  compact         Defragment FTS5 indexes, quantize vectors, and VACUUM DB')
+	println('  models          List or download ONNX models (minilm, clip, ocr, caption)')
 	println('  serve           Start a web server')
 	println('  daemon          Run the background inotify file watcher and incremental indexer')
 	println('  ocr             Run PP-OCR on a clipboard entry or image file')
@@ -48,7 +49,7 @@ fn run_main() ! {
 	rest := args[1..]
 
 	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query', 'serve', 'remove',
-		'compact'] {
+		'compact', 'models'] {
 		cfg.ensure_required_dependencies()!
 	}
 
@@ -73,6 +74,9 @@ fn run_main() ! {
 		}
 		'compact' {
 			cli.run_compact(&cfg, rest)!
+		}
+		'models' {
+			cli.run_models(&cfg, rest)!
 		}
 		'serve' {
 			cli.serve()!
