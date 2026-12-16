@@ -1,56 +1,45 @@
 # dsearch
 
-Local-first file, document, handwritten-note, OCR, and multimodal semantic desktop search engine written in **V** with a minimal **C++17 ONNX Runtime** FFI bridge.
+Fast, local-first search engine for your files, PDFs, handwritten notes, calendars, contacts, ZIM archives, and images. Built as a headless CLI and background daemon that other apps and launchers can query in milliseconds.
 
-## Architecture
-- **Pure V (`src/`):** CLI, TOML configuration (`~/.config/dsearch/config.toml`), tokenizer (math symbol aliases + 2-letter/English stopwords), TF-IDF (`MAX_DOC_TERMS = 4000`), BM25 + zero-allocation ranker, inline filters (`type:`, `filetype:`, `ext:`, `source:`, `in:`, `after:`), resilient ZIP/Deflate + structured XML/XHTML extractor (`epub`, `docx`, `pptx`, `xlsx`, `odt`/`ods`/`odp`/`odg`/`odf`), Poppler & `scrvn2write` extractors, binary PNG/GIF/WEBP/JPEG header parser, SQLite v11 repository & FTS5 (`files_fts`, `pdf_pages_fts`, `pdf_pages_trigram`), Linux `inotify` daemon, resource governor, and Hyprland/Wayland OCR clipboard workflow.
-- **C++17 FFI (`cpp/`):** Minimal `extern "C"` bridge strictly for ONNX Runtime inference (`AllMiniLML6V2Q` WordPiece embeddings, `CLIP ViT-B/32` BPE text & vision embeddings via `stb_image.h`, and `PP-OCR` det/rec printed & handwriting OCR with idle session unloading and disabled CPU memory arenas).
+- **Instant hybrid search:** combines full-text search (stemming, lemmatization, typo fallback) with local semantic embeddings.
+- **Broad format support:** plain text/code, HTML, PDFs (including embedded figures), EPUB & Office docs, OpenZIM archives, `.ics` calendars, `.vcf` contacts, handwritten notes (`.scrvn`, `.xopp`, `.rnote`, `.svgz`), and images (OCR + metadata + CLIP tagging).
+- **Private & laptop-friendly:** 100% offline, pauses heavy ML on battery, and stays ~10 MB idle in the background.
 
-## Build, Run & Install
-
-### With `make`
-```sh
-make             # check, test, and development build
-make build       # build cpp/libdsearch_ml.a and ./dsearch
-make release     # optimised production build
-make test        # run V unit & integration tests
-make models      # install PP-OCR models
-make install     # install release binary to ~/.local/bin/dsearch
-make service     # install binary and enable/restart dsearch-daemon.service
-```
-
-### Plain `v` commands
-`src/ml/ml.v` embeds the linker `#flag` directives for `cpp/libdsearch_ml.a` (and `src/store/` uses V's built-in `db.sqlite` and ORM), so once the C++ bridge archive exists (`make cpp/libdsearch_ml.a`, only needed after a fresh clone, `make clean`, or edits under `cpp/`), you can run, build, and test directly with `v`:
+## Quick Start
 
 ```sh
-# From the repository root
-v run src --help
-v -o dsearch src
-v test src
+# 1. Fetch vendored C dependencies (PDFium, SQLite3, stb)
+make fetch-deps
 
-# Or from inside src/
-v run . --help
-v run main.v --help
-v .
-v test .
+# 2. Build, install to ~/.local/bin/dsearch, and start the background daemon
+make service
+
+# 3. Download local AI models (MiniLM + OCR)
+dsearch models download core
 ```
 
-Pass `-cc gcc` (or set `export VFLAGS="-cc gcc"`) to skip V's initial `tcc` fallback warning when linking the C++ static archive.
+See [Installation](docs/INSTALL.md) and [Dependencies](docs/DEPENDENCIES.md) for details.
 
-## Quick Usage
+## Everyday Commands
+
 ```sh
-dsearch --version
-dsearch search "type:pdf thermodynamics" --semantic --explain
-dsearch query "type:image diagram" --limit 5
-dsearch index sync
-dsearch status
-dsearch doctor
+dsearch find "carnot cycle efficiency"         # hybrid semantic + keyword search
+dsearch find -t event "dentist"                # filter by type (event, contact, note, pdf, image...)
+dsearch find --image photo.png                 # reverse image search
+dsearch query "thermo" --limit 10              # JSON output for launchers/apps
+
+dsearch index ~/Documents/notes                # index a file or folder (live progress)
+dsearch reindex folder                         # interactive folder picker to rebuild
+dsearch sync                                   # incremental sync of all configured folders
+dsearch remove ~/Downloads/old                 # remove a path from the index
+dsearch compact                                # defragment & shrink the database
+
+dsearch models status                          # check installed ONNX models
+dsearch status                                 # daemon health & index stats
+dsearch doctor                                 # verify tools, models, and DB health
 ```
 
-## Documentation
-- [Architecture](docs/ARCHITECTURE.md)
-- [Configuration](docs/CONFIGURATION.md)
-- [Local model setup](docs/MODELS.md)
-- [Indexing reliability & resource controls](docs/INDEXING_RELIABILITY.md)
-- [Launcher & external integration notes](docs/PERSONAL_KNOWLEDGE.md)
-- [Roadmap](docs/ROADMAP.md)
+## License
+
+AGPL-3.0-only

@@ -16,7 +16,6 @@ fn print_help() {
 	println('  remove          Remove a file or folder from the index')
 	println('  compact         Defragment FTS5 indexes, quantize vectors, and VACUUM DB')
 	println('  models          List or download ONNX models (minilm, clip, ocr, caption)')
-	println('  serve           Start a web server')
 	println('  daemon          Run the background inotify file watcher and incremental indexer')
 	println('  ocr             Run PP-OCR on a clipboard entry or image file')
 	println('  status          Show daemon health, index statistics, and embedding progress')
@@ -48,7 +47,7 @@ fn run_main() ! {
 	cmd := args[0]
 	rest := args[1..]
 
-	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query', 'serve', 'remove',
+	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query', 'remove',
 		'compact', 'models'] {
 		cfg.ensure_required_dependencies()!
 	}
@@ -77,9 +76,6 @@ fn run_main() ! {
 		}
 		'models' {
 			cli.run_models(&cfg, rest)!
-		}
-		'serve' {
-			cli.serve()!
 		}
 		'daemon' {
 			cli.run_daemon(&cfg, rest)!

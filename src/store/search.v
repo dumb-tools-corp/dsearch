@@ -69,8 +69,8 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 		return []domain.SearchHit{}
 	}
 	lim := if limit > 0 { limit } else { 1 }
-	// Lower threshold (0.24 text / 0.20 clip) surfaces paraphrased passages worded differently!
-	min_sim := if modality == 'clip' { f32(0.20) } else { f32(0.24) }
+	// Strict similarity floor so unrelated queries return zero matches instead of noise.
+	min_sim := if modality == 'clip' { f32(0.25) } else { f32(0.35) }
 	mut raw := []C.DsearchVecHitC{len: lim, init: C.DsearchVecHitC{
 		path:    unsafe { nil }
 		snippet: unsafe { nil }
@@ -243,7 +243,14 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 		fh := fts_hits[p]
 		n_matched := if p in matched_slots && matched_slots[p].len > 0 { matched_slots[p].len } else { 1 }
 		cov := math.min(f64(n_matched) / total_slots, 1.0)
+		// Drop low-coverage OR-only noise on multi-word queries when filename didn't match.
+		if total_slots >= 2.0 && f_bonus <= 0.0 && has_fts && !fh.is_and && !fh.is_tri && cov < 0.50 {
+			continue
+		}
 		mut b := domain.compute_lexical_breakdown(fh.bm25, has_fts, fh.is_and, total_slots, cov, f_bonus)
+		if b.final_score < 25.0 {
+			continue
+		}
 		if has_fts && fh.is_tri {
 			for i, ch in b.channels {
 				if ch == 'bm25' {
@@ -252,7 +259,7 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			}
 		}
 		f := file_map[p]
-		if f.mtime > 0 && now_ns > f.mtime {
+		if f.mtime > 0 && now_ns > f.mtime && b.final_score >= 30.0 {
 			age_days := (now_ns - f.mtime) / i64(86_400_000_000_000)
 			if age_days <= 7 {
 				b.final_score = domain.round2(b.final_score + 15.0)

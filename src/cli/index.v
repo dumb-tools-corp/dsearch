@@ -7,12 +7,7 @@ import app
 import config
 import fs
 import ml
-import server
 import store
-
-pub fn serve() ! {
-	server.start_server()
-}
 
 fn make_sync_service(cfg &config.AppConfig, repo &store.SqliteIndexRepository, scanner &fs.WalkDirScanner, extractor &fs.CompositeTextExtractor, engine &ml.MlEngine, force_ml bool, verbose bool) app.SyncService {
 	return app.SyncService{

@@ -168,6 +168,16 @@ pub fn reciprocal_rank_fusion(channels [][]domain.SearchHit, limit int) []domain
 	mut results := []domain.SearchHit{cap: fused.len}
 	for _, entry in fused {
 		mut h := entry.hit
+		// Reject weak vector-only hallucinations when nothing actually matched lexically.
+		has_lex := h.fts > 0.0 || h.phrase || (h.has_explain && h.explain.filename_bonus > 0.0)
+		if !has_lex {
+			is_clip := h.has_explain && 'vector:clip' in h.explain.channels
+			floor := if is_clip { 0.25 } else { 0.36 }
+			vec_sim := if h.has_explain { math.max(h.vec, h.explain.dense_vector_sim) } else { h.vec }
+			if vec_sim < floor {
+				continue
+			}
+		}
 		h.score = domain.round2(entry.rrf * 10_000.0)
 		if h.has_explain {
 			h.explain.rrf_score = domain.round3(entry.rrf * 1000.0) / 1000.0
