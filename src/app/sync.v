@@ -8,6 +8,9 @@ import domain
 import fs
 import ml
 
+const doc_upsert_batch_size = 64
+const embed_chunk_batch_limit = 32
+
 pub struct SyncService {
 pub:
 	cfg       &config.AppConfig
@@ -55,11 +58,15 @@ pub fn (mut s SyncService) sync_target(target_path string, spawn_images bool) !d
 			s.cfg.settings.search.excluded_extensions, s.cfg.settings.search.include_hidden)
 		entries = sc.scan(s.cfg.settings.search.scan_max_depth, s.cfg.settings.search.scan_max_results)
 	} else if os.is_file(target_path) {
-		entries << domain.FileEntry{
-			path:   target_path
-			mtime:  os.file_last_mod_unix(target_path) * 1_000_000_000
-			size:   u64(os.file_size(target_path))
-			is_dir: false
+		if st := fs.stat_file_entry(target_path) {
+			entries << st
+		} else {
+			entries << domain.FileEntry{
+				path:   target_path
+				mtime:  os.file_last_mod_unix(target_path) * 1_000_000_000
+				size:   u64(os.file_size(target_path))
+				is_dir: false
+			}
 		}
 	}
 	if pin {
@@ -67,15 +74,59 @@ pub fn (mut s SyncService) sync_target(target_path string, spawn_images bool) !d
 			e.pinned = true
 		}
 	}
-	return s.sync_entries(entries, false, spawn_images, true)
+	return s.sync_entries(entries, false, false, spawn_images, true)
+}
+
+// Targeted incremental sync for a specific set of changed/deleted paths (used by inotify daemon).
+pub fn (mut s SyncService) sync_paths(paths []string, spawn_images bool) !domain.SyncSummary {
+	apply_background_priority(s.cfg.settings.resources.nice_level, s.cfg.settings.resources.ionice_idle)
+	os.mkdir_all(s.cfg.state_dir)!
+	mut seen := map[string]bool{}
+	mut entries := []domain.FileEntry{}
+	mut deleted := []string{}
+	for raw in paths {
+		p := raw.trim_right('/')
+		if p.len == 0 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if entry := fs.stat_file_entry(p) {
+			if s.scanner.is_path_excluded(p, entry.is_dir) {
+				deleted << p
+				continue
+			}
+			entries << entry
+		} else {
+			deleted << p
+		}
+	}
+	mut removed_count := 0
+	if deleted.len > 0 {
+		s.repo.remove_paths(deleted)!
+		removed_count = deleted.len
+	}
+	if entries.len == 0 {
+		if removed_count > 0 {
+			bump_revision(s.cfg.rev_file)
+		}
+		return domain.SyncSummary{
+			removed: removed_count
+		}
+	}
+	mut summary := s.sync_entries(entries, false, false, spawn_images, false)!
+	summary.removed += removed_count
+	if removed_count > 0 && summary.updated == 0 && summary.moved == 0 {
+		bump_revision(s.cfg.rev_file)
+	}
+	return summary
 }
 
 fn (mut s SyncService) sync_with_options(spawn_images bool, verify_hashes bool) !domain.SyncSummary {
 	apply_background_priority(s.cfg.settings.resources.nice_level, s.cfg.settings.resources.ionice_idle)
 	os.mkdir_all(s.cfg.state_dir)!
 	// Overlap parallel filesystem walking with SQLite metadata loading.
-	scan_task := spawn fn (sc &fs.WalkDirScanner, md int, mr int) []domain.FileEntry {
-		return sc.scan(md, mr)
+	scan_task := spawn fn (sc &fs.WalkDirScanner, md int, mr int) fs.ScanResult {
+		return sc.scan_with_status(md, mr)
 	}(s.scanner, s.cfg.settings.search.scan_max_depth, s.cfg.settings.search.scan_max_results)
 	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
 	mut existing := s.repo.load_file_records()!
@@ -83,23 +134,40 @@ fn (mut s SyncService) sync_with_options(spawn_images bool, verify_hashes bool) 
 	pending_pdf_jobs := s.repo.load_pending_job_paths('pdf_pages')!
 	text_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
 	clip_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
-	entries := scan_task.wait()
-	return s.sync_entries_loaded(entries, true, spawn_images, verify_hashes, mut existing, mut
-		img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
+	scan_res := scan_task.wait()
+	if scan_res.truncated {
+		eprintln('dsearch: warning: scan hit scan_max_results (${s.cfg.settings.search.scan_max_results}); skipping deletion purge to avoid dropping indexed files')
+	}
+	return s.sync_entries_loaded(scan_res.entries, true, scan_res.truncated, spawn_images,
+		verify_hashes, mut existing, mut img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
 }
 
-fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, spawn_images bool, verify_hashes bool) !domain.SyncSummary {
+fn (mut s SyncService) sync_entries(entries []domain.FileEntry, full_sync bool, scan_truncated bool, spawn_images bool, verify_hashes bool) !domain.SyncSummary {
 	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
 	mut existing := s.repo.load_file_records()!
 	mut img_meta := s.repo.load_image_cache_meta()!
 	pending_pdf_jobs := s.repo.load_pending_job_paths('pdf_pages')!
 	text_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.text_model_id, 'text')! } else { map[string]bool{} }
 	clip_embedded := if emb_enabled { s.repo.load_embedded_paths(ml.clip_model_id, 'clip')! } else { map[string]bool{} }
-	return s.sync_entries_loaded(entries, full_sync, spawn_images, verify_hashes, mut existing, mut
-		img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
+	return s.sync_entries_loaded(entries, full_sync, scan_truncated, spawn_images, verify_hashes, mut
+		existing, mut img_meta, pending_pdf_jobs, text_embedded, clip_embedded)
 }
 
-fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync bool, spawn_images bool, verify_hashes bool, mut existing map[string]store.FileRecordMeta, mut img_meta map[string]store.ImageCacheMeta, pending_pdf_jobs map[string]bool, text_embedded map[string]bool, clip_embedded map[string]bool) !domain.SyncSummary {
+fn (s &SyncService) flush_sync_batches(mut doc_batch []store.UpsertDocItem, mut embed_queue []PendingEmbedDoc, mut queued_chunks &int, allow_heavy_ml bool, emb_enabled bool) ! {
+	if doc_batch.len > 0 {
+		s.repo.upsert_documents_batch(doc_batch)!
+		doc_batch.clear()
+	}
+	if allow_heavy_ml && emb_enabled && embed_queue.len > 0 {
+		s.embed_text_batch(embed_queue)
+		embed_queue.clear()
+		unsafe {
+			*queued_chunks = 0
+		}
+	}
+}
+
+fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync bool, scan_truncated bool, spawn_images bool, verify_hashes bool, mut existing map[string]store.FileRecordMeta, mut img_meta map[string]store.ImageCacheMeta, pending_pdf_jobs map[string]bool, text_embedded map[string]bool, clip_embedded map[string]bool) !domain.SyncSummary {
 	emb_enabled := s.cfg.settings.indexing.embeddings_enabled
 
 	mut current_paths := map[string]bool{}
@@ -127,12 +195,12 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 		}
 	}
 
-	// Phase 2: Purge deleted paths (never purge pinned paths that still exist on disk!)
+	// Phase 2: Purge deleted paths (never purge when scan hit scan_max_results, and never purge pinned live paths!)
 	mut removed_paths := []string{}
 	if s.verbose {
 		finish_sync_progress()
 	}
-	if full_sync {
+	if full_sync && !scan_truncated {
 		mut removed_set := map[string]bool{}
 		for p, meta in existing {
 			if !current_paths[p] && !(meta.pinned && os.exists(p)) {
@@ -162,6 +230,9 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 	mut updated, mut pending_images := 0, 0
 	allow_heavy_ml := !s.heavy_ml_guard().paused
 	s.last_hb_ms = time.now().unix_milli()
+	mut doc_batch := []store.UpsertDocItem{cap: doc_upsert_batch_size}
+	mut embed_queue := []PendingEmbedDoc{cap: 32}
+	mut queued_chunks := 0
 
 	for idx, entry in entries {
 		if !daemon_is_running() {
@@ -256,6 +327,8 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 
 		title := os.base(p_str)
 		if is_img {
+			s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks, allow_heavy_ml,
+				emb_enabled)!
 			if s.verbose && content_changed {
 				print_sync_progress(idx + 1, entries.len, updated, p_str, 'image', 'indexing')
 			}
@@ -273,6 +346,8 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 			print_sync_progress(idx + 1, entries.len, updated, p_str, ek, 'indexing')
 		}
 		if is_paged_doc && !file_changed && !needs_pdf_retry && emb_missing && allow_heavy_ml {
+			s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks, allow_heavy_ml,
+				emb_enabled)!
 			pages := s.repo.load_pdf_pages_text(p_str)!
 			if pages.len > 0 {
 				s.embed_text(p_str, ml.chunk_paged_text(pages), current_hash)
@@ -286,6 +361,8 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 		mut has_body := false
 
 		if !entry.is_dir && is_paged_doc && entry.size > 0 {
+			s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks, allow_heavy_ml,
+				emb_enabled)!
 			if !(s.repo.claim_model_job(p_str, 'pdf_pages')!) {
 				continue
 			}
@@ -296,7 +373,9 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 			if !ok {
 				s.repo.fail_model_job(p_str, 'pdf_pages')!
 				if !(s.repo.model_job_pending(p_str, 'pdf_pages')!) {
-					s.repo.upsert_document(&entry, title, '', false, current_hash)!
+					mut failed_entry := entry
+					failed_entry.entry_kind = entry_kind_from_file_kind(kind, entry.is_dir, false)
+					s.repo.upsert_document(&failed_entry, title, '', false, current_hash)!
 				}
 				continue
 			}
@@ -314,17 +393,41 @@ fn (mut s SyncService) sync_entries_loaded(entries []domain.FileEntry, full_sync
 
 		mut doc_entry := entry
 		doc_entry.entry_kind = entry_kind_from_file_kind(kind, entry.is_dir, has_body)
-		s.repo.upsert_document(&doc_entry, title, body, has_body, current_hash)!
+		doc_batch << store.UpsertDocItem{
+			entry:        doc_entry
+			title:        title
+			body:         body
+			has_body:     has_body
+			content_hash: current_hash
+		}
 		if allow_heavy_ml && emb_enabled && has_body {
-			chunks := if has_paged { ml.chunk_paged_text(paged_texts) } else { ml.chunk_plain_text(body) }
-			s.embed_text(p_str, chunks, current_hash)
 			if has_paged {
+				s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks,
+					allow_heavy_ml, emb_enabled)!
+				s.embed_text(p_str, ml.chunk_paged_text(paged_texts), current_hash)
 				s.ml.force_unload_ocr()
 				trim_process_heap()
+			} else {
+				chunks := ml.chunk_plain_text(body)
+				if chunks.len > 0 {
+					embed_queue << PendingEmbedDoc{
+						path:   p_str
+						chunks: chunks
+						hash:   current_hash
+					}
+					queued_chunks += chunks.len
+				}
 			}
+		}
+		if doc_batch.len >= doc_upsert_batch_size || queued_chunks >= embed_chunk_batch_limit {
+			s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks, allow_heavy_ml,
+				emb_enabled)!
 		}
 		updated++
 	}
+
+	s.flush_sync_batches(mut doc_batch, mut embed_queue, mut &queued_chunks, allow_heavy_ml,
+		emb_enabled)!
 
 	if s.verbose {
 		finish_sync_progress()

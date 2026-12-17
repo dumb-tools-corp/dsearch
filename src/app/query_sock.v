@@ -7,6 +7,7 @@ import strings
 import time
 import config
 import domain
+import fs
 import ml
 import store
 
@@ -73,8 +74,18 @@ pub fn query_via_daemon(sock_path string, req &QueryRequest) ?[]domain.SearchHit
 	return hits
 }
 
+fn needs_preview_render(hits []domain.SearchHit) bool {
+	for hit in hits {
+		if hit.preview.len == 0 && !hit.is_dir && (hit.page > 0
+			|| fs.is_note_document_path(hit.path) || fs.is_office_document_path(hit.path)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Background Unix-socket server inside `dsearch daemon`: keeps MiniLM warm in RAM
-// while actively queried (~4ms inference) and auto-unloads after 5 min idle (~10MB RSS).
+// while actively queried (~4ms inference) and auto-unloads after 30s idle (~10MB RSS).
 pub fn serve_query_socket(cfg &config.AppConfig) {
 	os.rm(cfg.query_sock_path) or {}
 	mut listener := unix.listen_stream(cfg.query_sock_path) or {
@@ -89,8 +100,13 @@ pub fn serve_query_socket(cfg &config.AppConfig) {
 
 	mut repo_open := false
 	mut repo := store.SqliteIndexRepository{}
+	threads := if cfg.settings.models.inference_threads > 0 {
+		cfg.settings.models.inference_threads
+	} else {
+		2
+	}
 	mut engine := ml.new_ml_engine(cfg.models_dir, cfg.settings.models.ocr_printed, cfg.settings.models.ocr_handwriting,
-		4)
+		threads)
 	defer {
 		engine.free()
 		if repo_open {
@@ -127,15 +143,35 @@ pub fn serve_query_socket(cfg &config.AppConfig) {
 			handle_query_conn(mut conn, cfg, &repo, &engine)
 			last_query_sec = unix_now()
 			models_loaded = true
+		} else {
+			conn.close() or {}
 		}
-		conn.close() or {}
 	}
+}
+
+fn finish_conn_with_previews(mut conn unix.StreamConn, mut hits []domain.SearchHit, state_dir string, note_bin string) {
+	for mut hit in hits {
+		if hit.preview.len == 0 && !hit.is_dir && (hit.page > 0
+			|| fs.is_note_document_path(hit.path) || fs.is_office_document_path(hit.path)) {
+			if prev := fs.render_document_preview(hit.path, hit.page, state_dir, note_bin) {
+				hit.preview = prev
+			}
+		}
+	}
+	conn.write_string(json2.encode(hits) + '\n') or {}
+	conn.close() or {}
 }
 
 fn handle_query_conn(mut conn unix.StreamConn, cfg &config.AppConfig, repo &store.SqliteIndexRepository, engine &ml.MlEngine) {
 	conn.set_read_timeout(2 * time.second)
-	line := read_line_conn(mut conn) or { return }
-	req := json2.decode[QueryRequest](line) or { return }
+	line := read_line_conn(mut conn) or {
+		conn.close() or {}
+		return
+	}
+	req := json2.decode[QueryRequest](line) or {
+		conn.close() or {}
+		return
+	}
 	qsvc := QueryService{
 		repo: repo
 		ml:   engine
@@ -146,8 +182,13 @@ fn handle_query_conn(mut conn unix.StreamConn, cfg &config.AppConfig, repo &stor
 		parsed := domain.parse_query(req.raw_query)
 		qsvc.search_parsed(&parsed, req.limit, req.mode, req.semantic) or { []domain.SearchHit{} }
 	}
-	if req.with_previews {
-		populate_hit_previews(mut hits, cfg)
+	// Render uncached document/note previews off the accept loop so fast queries never stall!
+	if req.with_previews && needs_preview_render(hits) {
+		state_dir := cfg.state_dir
+		note_bin := cfg.settings.indexing.notes.binary
+		spawn finish_conn_with_previews(mut conn, mut hits, state_dir, note_bin)
+		return
 	}
 	conn.write_string(json2.encode(hits) + '\n') or {}
+	conn.close() or {}
 }

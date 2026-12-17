@@ -72,9 +72,11 @@ fn (mut s SyncService) index_paged_document(p_str string, kind fs.FileKind, hash
 	is_note := kind == .note
 	note_bin := s.cfg.settings.indexing.notes.binary
 	pages := if is_note {
-		fs.extract_note_pages_with_bin(p_str, note_bin, s.cfg.settings.indexing.notes.page_limit)
+		fs.extract_note_pages_with_limit(p_str, note_bin, s.cfg.settings.indexing.notes.page_limit,
+			s.cfg.settings.indexing.max_text_chars)
 	} else {
-		fs.extract_pdf_pages(p_str, s.cfg.settings.indexing.pdf.page_limit)
+		fs.extract_pdf_pages_with_limit(p_str, s.cfg.settings.indexing.pdf.page_limit,
+			s.cfg.settings.indexing.pdf.max_chars)
 	}
 	if is_note && domain.file_ext_lower(p_str) == 'svgz' && pages.len == 0 {
 		return []fs.ExtractedPage{}, true

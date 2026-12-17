@@ -24,6 +24,14 @@ pub mut:
 	body  string
 }
 
+@[table: 'files_trigram']
+pub struct FileTrigramRow {
+pub mut:
+	path  string
+	title string
+	body  string
+}
+
 @[table: 'image_cache']
 pub struct ImageCacheRow {
 pub mut:

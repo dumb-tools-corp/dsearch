@@ -8,6 +8,12 @@ import fs
 import ml
 import store
 
+struct PendingEmbedDoc {
+	path   string
+	chunks []ml.ChunkInput
+	hash   string
+}
+
 fn (s &SyncService) embed_text(path string, chunks []ml.ChunkInput, hash string) {
 	if chunks.len == 0 {
 		return
@@ -17,6 +23,79 @@ fn (s &SyncService) embed_text(path string, chunks []ml.ChunkInput, hash string)
 		s.repo.replace_text_embeddings(path, ml.text_model_id, 'text', vecs, h) or {}
 	} else {
 		eprintln('dsearch: document embedding failed for ${path}: ${err}')
+	}
+}
+
+// Batch chunks across multiple documents into a single ONNX batch call and a single SQLite transaction.
+fn (s &SyncService) embed_text_batch(docs []PendingEmbedDoc) {
+	if docs.len == 0 {
+		return
+	}
+	if docs.len == 1 {
+		s.embed_text(docs[0].path, docs[0].chunks, docs[0].hash)
+		return
+	}
+	mut flat := []ml.ChunkInput{}
+	mut doc_indices := []int{}
+	mut doc_hashes := []string{cap: docs.len}
+	for di, d in docs {
+		h := if d.hash.len > 0 { d.hash } else { fs.hash_file_blake3(d.path) or { '' } }
+		doc_hashes << h
+		if h.len == 0 {
+			continue
+		}
+		for ch in d.chunks {
+			trimmed := ch.text.trim_space()
+			if trimmed.len == 0 {
+				continue
+			}
+			flat << ml.ChunkInput{
+				page_no: ch.page_no
+				text:    trimmed
+			}
+			doc_indices << di
+		}
+	}
+	if flat.len == 0 {
+		return
+	}
+	vecs := s.ml.embed_document_chunks(flat) or {
+		// Fall back per-document so one bad chunk doesn't fail the batch.
+		for d in docs {
+			s.embed_text(d.path, d.chunks, d.hash)
+		}
+		return
+	}
+	if vecs.len != flat.len {
+		for d in docs {
+			s.embed_text(d.path, d.chunks, d.hash)
+		}
+		return
+	}
+	mut grouped := [][]domain.EmbeddedChunk{len: docs.len}
+	for i, v in vecs {
+		di := doc_indices[i]
+		grouped[di] << domain.EmbeddedChunk{
+			chunk_index: i64(grouped[di].len)
+			page_no:     v.page_no
+			snippet:     v.snippet
+			vector:      v.vector
+		}
+	}
+	mut batch_docs := []store.BatchEmbeddingDoc{cap: docs.len}
+	for di, d in docs {
+		if grouped[di].len > 0 && doc_hashes[di].len > 0 {
+			batch_docs << store.BatchEmbeddingDoc{
+				path:   d.path
+				chunks: grouped[di]
+				hash:   doc_hashes[di]
+			}
+		}
+	}
+	if batch_docs.len > 0 {
+		s.repo.replace_text_embeddings_batch(ml.text_model_id, 'text', batch_docs) or {
+			eprintln('dsearch: batch embedding store failed: ${err}')
+		}
 	}
 }
 
@@ -64,6 +143,9 @@ fn (s &SyncService) index_pdf_page_images(pdf_path string, page_no int, page_tex
 		unsafe {
 			(*img_count)++
 		}
+	}
+	if imgs.len > 0 {
+		os.rmdir_all(os.dir(imgs[0])) or {}
 	}
 	return updated_text
 }

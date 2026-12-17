@@ -3,6 +3,7 @@ module main
 import os
 import cli
 import config
+import fs
 
 fn print_help() {
 	println('dsearch ${config.app_version} — local hybrid semantic + lexical desktop search engine on V.\n')
@@ -48,8 +49,8 @@ fn run_main() ! {
 	rest := args[1..]
 
 	if cmd !in ['config', 'doctor', 'status', 'search', 'find', 'query', 'remove',
-		'compact', 'models'] {
-		cfg.ensure_required_dependencies()!
+		'compact', 'models', 'ocr'] {
+		cfg.ensure_required_dependencies(fs.pdfium_available())!
 	}
 
 	match cmd {

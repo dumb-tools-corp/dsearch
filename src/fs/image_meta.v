@@ -28,8 +28,8 @@ fn read_exif_ascii(tiff []u8, count int, val_off int) string {
 	return s
 }
 
-fn parse_exif_ifd(tiff []u8, ifd_off int, le bool, mut tags map[string]string) {
-	if ifd_off < 0 || ifd_off + 2 > tiff.len {
+fn parse_exif_ifd(tiff []u8, ifd_off int, le bool, depth int, mut tags map[string]string) {
+	if depth > 4 || ifd_off < 0 || ifd_off + 2 > tiff.len {
 		return
 	}
 	n := int(read_u16_exif(tiff, ifd_off, le))
@@ -43,9 +43,11 @@ fn parse_exif_ifd(tiff []u8, ifd_off int, le bool, mut tags map[string]string) {
 		cnt := int(read_u32_exif(tiff, e + 4, le))
 		val_off := if cnt <= 4 { e + 8 } else { int(read_u32_exif(tiff, e + 8, le)) }
 		if tag == 0x8769 {
-			// ExifIFD sub-pointer
+			// ExifIFD sub-pointer (depth-bounded against cyclic/malformed EXIF)
 			sub_off := int(read_u32_exif(tiff, e + 8, le))
-			parse_exif_ifd(tiff, sub_off, le, mut tags)
+			if sub_off != ifd_off {
+				parse_exif_ifd(tiff, sub_off, le, depth + 1, mut tags)
+			}
 			continue
 		}
 		if typ != 2 {
@@ -106,10 +108,15 @@ fn extract_jpeg_meta(buf []u8) string {
 			be := tiff[0] == `M` && tiff[1] == `M`
 			if le || be {
 				ifd0 := int(read_u32_exif(tiff, 4, le))
-				parse_exif_ifd(tiff, ifd0, le, mut tags)
+				parse_exif_ifd(tiff, ifd0, le, 0, mut tags)
 			}
 		} else if marker == 0xe1 && seg.len > 29 && seg[0..28].bytestr().contains('ns.adobe.com/xap') {
 			extract_xmp_fields(seg.bytestr(), mut xmp_parts)
+		} else if marker == 0xfe && seg.len > 0 && seg.len <= 2048 {
+			com := seg.bytestr().trim_right('\x00').trim_space()
+			if com.len > 0 && com !in xmp_parts {
+				xmp_parts << com
+			}
 		}
 		i += 2 + seg_len
 	}
@@ -151,6 +158,31 @@ fn extract_png_meta(buf []u8) string {
 				if key.to_lower() in ['title', 'description', 'comment', 'author', 'software',
 					'source', 'creation time'] && val.len > 0 {
 					parts << '${key}: ${val}'
+				}
+			}
+		} else if ctype == 'iTXt' && clen > 4 && clen < 32768 {
+			// PNG iTXt: keyword \0 compression_flag(1) compression_method(1) lang \0 translated_kw \0 utf8_text
+			data := buf[i + 8..i + 8 + clen]
+			nul1 := data.index(u8(0))
+			if nul1 > 0 && nul1 + 3 < data.len && data[nul1 + 1] == 0 {
+				key := data[..nul1].bytestr().trim_space()
+				mut pos := nul1 + 3
+				for pos < data.len && data[pos] != 0 {
+					pos++
+				}
+				pos++ // skip lang NUL
+				for pos < data.len && data[pos] != 0 {
+					pos++
+				}
+				pos++ // skip translated keyword NUL
+				if pos < data.len {
+					val := data[pos..].bytestr().trim_space()
+					if key == 'XML:com.adobe.xmp' && val.len > 0 {
+						extract_xmp_fields(val, mut parts)
+					} else if key.to_lower() in ['title', 'description', 'comment', 'author',
+						'software', 'source', 'creation time'] && val.len > 0 {
+						parts << '${key}: ${val}'
+					}
 				}
 			}
 		}

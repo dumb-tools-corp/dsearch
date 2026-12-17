@@ -186,10 +186,16 @@ pub fn run_models(cfg &config.AppConfig, args []string) ! {
 		return error('unknown models subcommand: ${sub} (expected status, list, or download)')
 	}
 	target := if args.len > 1 { args[1] } else { 'core' }
+	valid_packs := ['minilm', 'clip', 'ocr', 'ocr-handwriting', 'caption']
 	selected := match target {
-		'all' { ['minilm', 'clip', 'ocr', 'ocr-handwriting', 'caption'] }
+		'all' { valid_packs.clone() }
 		'core' { ['minilm', 'ocr', 'ocr-handwriting'] }
-		else { [target] }
+		else {
+			if target !in valid_packs {
+				return error('unknown model pack: ${target} (valid packs: core, all, ${valid_packs.join(', ')})')
+			}
+			[target]
+		}
 	}
 	mut downloaded, mut skipped := 0, 0
 	for a in assets {

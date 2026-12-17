@@ -24,13 +24,14 @@ fn make_sync_service(cfg &config.AppConfig, repo &store.SqliteIndexRepository, s
 pub fn run_sync(cfg &config.AppConfig, args []string) ! {
 	if args.len > 0 && args[0] in ['-h', '--help'] {
 		println('Usage: dsearch sync [OPTIONS]')
-		println('  --verify        Re-hash unchanged files with BLAKE3 (slower, full integrity check)')
-		println('  --force         Run embeddings & OCR even on battery / high CPU load')
-		println('  --fast          (default) Trust nanosecond mtime + size on unchanged files')
-		println('  --recover       Requeue interrupted model jobs')
-		println('  --no-images     Skip background image OCR/tagging pass')
-		println('  --images-only   Only process pending images (supports --limit N)')
-		println('  --quiet         Suppress JSON summary output')
+		println('  --verify             Re-hash unchanged files with BLAKE3 (slower, full integrity check)')
+		println('  --force              Run embeddings & OCR even on battery / high CPU load')
+		println('  --fast               (default) Trust nanosecond mtime + size on unchanged files')
+		println('  --recover            Requeue interrupted model jobs')
+		println('  --no-images          Skip background image OCR/tagging pass')
+		println('  --images-only        Only process pending images (supports --limit N)')
+		println('  --paths-file <FILE>  Sync only the newline-separated paths in FILE (deletes FILE after reading)')
+		println('  --quiet              Suppress JSON summary output')
 		return
 	}
 	mut repo := store.open_repo(cfg.db_path)!
@@ -53,7 +54,19 @@ pub fn run_sync(cfg &config.AppConfig, args []string) ! {
 	if '--recover' in args {
 		repo.recover_interrupted_jobs() or {}
 	}
-	summary := if '--verify' in args {
+	mut paths_file := ''
+	for i := 0; i + 1 < args.len; i++ {
+		if args[i] == '--paths-file' {
+			paths_file = args[i + 1]
+			break
+		}
+	}
+	summary := if paths_file.len > 0 {
+		raw_paths := os.read_file(paths_file) or { '' }
+		os.rm(paths_file) or {}
+		target_paths := raw_paths.split_into_lines().map(it.trim_space()).filter(it.len > 0)
+		svc.sync_paths(target_paths, '--no-images' !in args)!
+	} else if '--verify' in args {
 		svc.sync('--no-images' !in args)!
 	} else {
 		svc.sync_fast('--no-images' !in args)!
@@ -170,13 +183,21 @@ pub fn run_compact(cfg &config.AppConfig, _ []string) ! {
 	before := u64(os.file_size(cfg.db_path))
 	converted := repo.compact_db()!
 	after := u64(os.file_size(cfg.db_path))
-	println('Compacted database: ${format_bytes(before)} -> ${format_bytes(after)} (quantized ${converted} vectors to SQ8)')
+	mut valid_keys := map[string]bool{}
+	for p, meta in repo.load_file_records() or { map[string]store.FileRecordMeta{} } {
+		if meta.content_hash.len >= 12 {
+			valid_keys['${fs.hash_bytes_blake3(p.bytes())}-${meta.content_hash[..12]}'] = true
+		}
+	}
+	pruned := fs.prune_preview_cache(cfg.state_dir, valid_keys)
+	println('Compacted database: ${format_bytes(before)} -> ${format_bytes(after)} (quantized ${converted} vectors to SQ8, pruned ${pruned} orphaned preview cache entries)')
 }
 
 pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 	app.install_stop_signals()
 	mut watcher := fs.new_inotify_watcher(cfg.search_roots, cfg.settings.search.excluded_directories,
-		cfg.settings.search.include_hidden, cfg.settings.search.scan_max_depth)!
+		cfg.settings.search.excluded_extensions, cfg.settings.search.include_hidden,
+		cfg.settings.search.scan_max_depth)!
 	defer {
 		watcher.close()
 	}
@@ -189,15 +210,18 @@ pub fn run_daemon(cfg &config.AppConfig, args []string) ! {
 }
 
 pub fn run_ocr(cfg &config.AppConfig, args []string) ! {
-	if args.len < 2 {
-		println('Usage: dsearch ocr <clip <ID> | file <PATH>> [--window <ADDR>]')
+	if args.len < 2 || args[0] in ['-h', '--help'] {
+		println('Usage: dsearch ocr <clip <ID> | file <PATH>> [--window <ADDR>] [--stdout]')
 		return
 	}
 	mut window_addr := ''
-	for i := 2; i + 1 < args.len; i++ {
-		if args[i] == '--window' {
+	mut to_stdout := false
+	for i := 2; i < args.len; i++ {
+		if args[i] == '--window' && i + 1 < args.len {
 			window_addr = args[i + 1]
 			i++
+		} else if args[i] == '--stdout' {
+			to_stdout = true
 		}
 	}
 	mut engine := make_engine(cfg)
@@ -205,8 +229,8 @@ pub fn run_ocr(cfg &config.AppConfig, args []string) ! {
 		engine.free()
 	}
 	match args[0] {
-		'clip' { app.ocr_clipboard(&engine, args[1], window_addr)! }
-		'file' { app.ocr_file(&engine, args[1], window_addr)! }
+		'clip' { app.ocr_clipboard(&engine, args[1], window_addr, to_stdout)! }
+		'file' { app.ocr_file(&engine, args[1], window_addr, to_stdout)! }
 		else { return error('unknown ocr subcommand: ${args[0]}') }
 	}
 }

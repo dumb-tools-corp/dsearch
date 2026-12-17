@@ -98,7 +98,11 @@ static inline void dsearch_sql_pending_counts(
         text_model_id);
     *out_img_emb = dsearch_sql_count_query(
         db,
-        "SELECT COUNT(*) FROM files f LEFT JOIN (SELECT DISTINCT path FROM embedding_vectors WHERE model_id = ?1 AND modality = 'text') ev ON ev.path = f.path WHERE f.has_body = 1 AND f.entry_kind = 'image' AND ev.path IS NULL",
+        "SELECT COUNT(*) FROM files f "
+        "WHERE f.entry_kind = 'image' "
+        "AND NOT EXISTS (SELECT 1 FROM model_jobs mj WHERE mj.path = f.path AND mj.task = 'image_ocr' AND (mj.status = 'failed' OR mj.attempts >= 3)) "
+        "AND (NOT EXISTS (SELECT 1 FROM embedding_vectors ev WHERE ev.path = f.path AND ev.modality = 'clip') "
+        "OR (f.has_body = 1 AND NOT EXISTS (SELECT 1 FROM embedding_vectors ev WHERE ev.path = f.path AND ev.model_id = ?1 AND ev.modality = 'text')))",
         text_model_id);
     sqlite3_close(db);
 }

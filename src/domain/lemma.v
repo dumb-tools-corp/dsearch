@@ -57,8 +57,8 @@ pub fn enrich_index_text(text string) string {
 			}
 		}
 	}
-	// Scan tokens (capped at 64KB) for irregular lemmas that Porter stemming won't bridge.
-	scan := if text.len > 65_536 { text[..65_536] } else { text }
+	// Scan tokens (capped at 64KB on UTF-8 boundary) for irregular lemmas that Porter stemming won't bridge.
+	scan := utf8_truncate_bytes(text, 65_536)
 	for tok in extract_raw_tokens(scan) {
 		if lemma := irregular_lemmas[tok] {
 			if !seen[lemma] {

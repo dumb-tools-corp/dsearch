@@ -50,6 +50,7 @@ struct PdfiumApi {
     int (*Bitmap_GetStride)(FPDF_BITMAP) = nullptr;
     int (*Bitmap_GetWidth)(FPDF_BITMAP) = nullptr;
     int (*Bitmap_GetHeight)(FPDF_BITMAP) = nullptr;
+    int (*Bitmap_GetFormat)(FPDF_BITMAP) = nullptr;
     void (*Bitmap_Destroy)(FPDF_BITMAP) = nullptr;
     void (*RenderPageBitmap)(FPDF_BITMAP, FPDF_PAGE, int, int, int, int, int, int) = nullptr;
     int (*Page_CountObjects)(FPDF_PAGE) = nullptr;
@@ -116,6 +117,7 @@ bool ensure_pdfium() {
     g_pdf.Bitmap_GetStride = reinterpret_cast<decltype(g_pdf.Bitmap_GetStride)>(sym("FPDFBitmap_GetStride"));
     g_pdf.Bitmap_GetWidth = reinterpret_cast<decltype(g_pdf.Bitmap_GetWidth)>(sym("FPDFBitmap_GetWidth"));
     g_pdf.Bitmap_GetHeight = reinterpret_cast<decltype(g_pdf.Bitmap_GetHeight)>(sym("FPDFBitmap_GetHeight"));
+    g_pdf.Bitmap_GetFormat = reinterpret_cast<decltype(g_pdf.Bitmap_GetFormat)>(sym("FPDFBitmap_GetFormat"));
     g_pdf.Bitmap_Destroy = reinterpret_cast<decltype(g_pdf.Bitmap_Destroy)>(sym("FPDFBitmap_Destroy"));
     g_pdf.RenderPageBitmap = reinterpret_cast<decltype(g_pdf.RenderPageBitmap)>(sym("FPDF_RenderPageBitmap"));
     g_pdf.Page_CountObjects = reinterpret_cast<decltype(g_pdf.Page_CountObjects)>(sym("FPDFPage_CountObjects"));
@@ -163,24 +165,69 @@ void append_utf16_as_utf8(const unsigned short* src, int len, std::string& out) 
     }
 }
 
-bool write_bgra_bitmap_png(FPDF_BITMAP bmp, const char* out_png) {
+bool write_bitmap_png_atomic(FPDF_BITMAP bmp, const char* out_png) {
     if (!bmp || !out_png) return false;
     int w = g_pdf.Bitmap_GetWidth(bmp);
     int h = g_pdf.Bitmap_GetHeight(bmp);
     int stride = g_pdf.Bitmap_GetStride(bmp);
     const uint8_t* buf = static_cast<const uint8_t*>(g_pdf.Bitmap_GetBuffer(bmp));
-    if (!buf || w <= 0 || h <= 0 || stride < w * 4) return false;
-    std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* row = buf + static_cast<size_t>(y) * stride;
-        uint8_t* dst = rgb.data() + static_cast<size_t>(y) * w * 3;
-        for (int x = 0; x < w; ++x) {
-            dst[x * 3 + 0] = row[x * 4 + 2];
-            dst[x * 3 + 1] = row[x * 4 + 1];
-            dst[x * 3 + 2] = row[x * 4 + 0];
-        }
+    if (!buf || w <= 0 || h <= 0 || stride <= 0) return false;
+
+    // PDFium formats: 1=Gray, 2=BGR, 3=BGRx, 4=BGRA. Default to 4 if FPDFBitmap_GetFormat is absent.
+    int fmt = g_pdf.Bitmap_GetFormat ? g_pdf.Bitmap_GetFormat(bmp) : 4;
+    if (fmt <= 0) {
+        if (stride >= w * 4) fmt = 4;
+        else if (stride >= w * 3) fmt = 2;
+        else if (stride >= w) fmt = 1;
+        else return false;
     }
-    return stbi_write_png(out_png, w, h, 3, rgb.data(), w * 3) != 0;
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+    if (fmt == 1 && stride >= w) {
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = buf + static_cast<size_t>(y) * stride;
+            uint8_t* dst = rgb.data() + static_cast<size_t>(y) * w * 3;
+            for (int x = 0; x < w; ++x) {
+                uint8_t g = row[x];
+                dst[x * 3 + 0] = g;
+                dst[x * 3 + 1] = g;
+                dst[x * 3 + 2] = g;
+            }
+        }
+    } else if (fmt == 2 && stride >= w * 3) {
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = buf + static_cast<size_t>(y) * stride;
+            uint8_t* dst = rgb.data() + static_cast<size_t>(y) * w * 3;
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3 + 0] = row[x * 3 + 2];
+                dst[x * 3 + 1] = row[x * 3 + 1];
+                dst[x * 3 + 2] = row[x * 3 + 0];
+            }
+        }
+    } else if (stride >= w * 4) {
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = buf + static_cast<size_t>(y) * stride;
+            uint8_t* dst = rgb.data() + static_cast<size_t>(y) * w * 3;
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3 + 0] = row[x * 4 + 2];
+                dst[x * 3 + 1] = row[x * 4 + 1];
+                dst[x * 3 + 2] = row[x * 4 + 0];
+            }
+        }
+    } else {
+        return false;
+    }
+
+    std::string tmp_path = std::string(out_png) + ".tmp." + std::to_string(getpid());
+    if (stbi_write_png(tmp_path.c_str(), w, h, 3, rgb.data(), w * 3) == 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), out_png) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -192,7 +239,7 @@ int dsearch_pdf_available(void) {
     return ensure_pdfium() ? 1 : 0;
 }
 
-char* dsearch_pdf_extract_all_pages(const char* path, int max_pages, int* out_page_count) {
+char* dsearch_pdf_extract_all_pages(const char* path, int max_pages, int max_chars, int* out_page_count) {
     if (out_page_count) *out_page_count = 0;
     if (!path) return nullptr;
     std::lock_guard<std::mutex> lock(g_pdf_mu);
@@ -200,22 +247,32 @@ char* dsearch_pdf_extract_all_pages(const char* path, int max_pages, int* out_pa
     FPDF_DOCUMENT doc = g_pdf.LoadDocument(path, nullptr);
     if (!doc) return nullptr;
     int total = g_pdf.GetPageCount(doc);
+    if (total <= 0) {
+        g_pdf.CloseDocument(doc);
+        return nullptr;
+    }
+    int char_budget = (max_chars > 0) ? std::clamp(max_chars, 10000, 50000000) : 2500000;
     int n = std::min(total, std::clamp(max_pages, 1, 5000));
+    int remaining_chars = char_budget;
     std::string out;
-    out.reserve(static_cast<size_t>(n) * 1024);
+    out.reserve(static_cast<size_t>(std::min(n * 1024, std::min(char_budget, 2500000))));
     std::vector<unsigned short> u16;
     for (int i = 0; i < n; ++i) {
         if (i > 0) out.push_back('\x0c');
+        if (remaining_chars <= 0) continue;
         FPDF_PAGE pg = g_pdf.LoadPage(doc, i);
         if (!pg) continue;
         FPDF_TEXTPAGE tp = g_pdf.Text_LoadPage(pg);
         if (tp) {
             int cnt = g_pdf.Text_CountChars(tp);
             if (cnt > 0) {
-                int capped = std::min(cnt, 40000);
+                int capped = std::min(cnt, remaining_chars);
                 u16.resize(static_cast<size_t>(capped) + 2);
                 int got = g_pdf.Text_GetText(tp, 0, capped, u16.data());
-                if (got > 1) append_utf16_as_utf8(u16.data(), got - 1, out);
+                if (got > 1) {
+                    append_utf16_as_utf8(u16.data(), got - 1, out);
+                    remaining_chars -= (got - 1);
+                }
             }
             g_pdf.Text_ClosePage(tp);
         }
@@ -256,7 +313,7 @@ int dsearch_pdf_render_page_png(const char* path, int page_no, int max_dim, cons
     if (bmp) {
         g_pdf.Bitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFFUL);
         g_pdf.RenderPageBitmap(bmp, pg, 0, 0, w, h, 0, 0);
-        ok = write_bgra_bitmap_png(bmp, out_png);
+        ok = write_bitmap_png_atomic(bmp, out_png);
         g_pdf.Bitmap_Destroy(bmp);
     }
     g_pdf.ClosePage(pg);
@@ -292,7 +349,7 @@ int dsearch_pdf_extract_page_images(const char* path, int page_no, const char* o
         int h = g_pdf.Bitmap_GetHeight(bmp);
         if (w >= min_dim && h >= min_dim) {
             std::string out_p = std::string(out_dir) + "/img-" + std::to_string(saved) + ".png";
-            if (write_bgra_bitmap_png(bmp, out_p.c_str())) ++saved;
+            if (write_bitmap_png_atomic(bmp, out_p.c_str())) ++saved;
         }
         g_pdf.Bitmap_Destroy(bmp);
     }

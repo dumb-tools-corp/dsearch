@@ -8,8 +8,24 @@ import domain
 import fs
 
 // pdf_pages_fts and pdf_pages_trigram are external-content FTS5 tables synced by SQLite triggers.
-const indexed_tables = ['files', 'files_fts', 'image_cache', 'pdf_pages', 'embedding_vectors',
-	'model_jobs']
+const indexed_tables = ['files', 'files_fts', 'files_trigram', 'image_cache', 'pdf_pages',
+	'embedding_vectors', 'model_jobs']
+
+pub struct UpsertDocItem {
+pub:
+	entry        domain.FileEntry
+	title        string
+	body         string
+	has_body     bool
+	content_hash string
+}
+
+pub struct BatchEmbeddingDoc {
+pub:
+	path   string
+	chunks []domain.EmbeddedChunk
+	hash   string
+}
 
 pub struct FileRecordMeta {
 pub:
@@ -207,6 +223,21 @@ pub fn (r &SqliteIndexRepository) find_by_inode(dev u64, ino u64) !string {
 }
 
 pub fn (r &SqliteIndexRepository) upsert_document(entry &domain.FileEntry, title string, body string, has_body bool, content_hash string) ! {
+	r.upsert_documents_batch([
+		UpsertDocItem{
+			entry:        *entry
+			title:        title
+			body:         body
+			has_body:     has_body
+			content_hash: content_hash
+		},
+	])!
+}
+
+pub fn (r &SqliteIndexRepository) upsert_documents_batch(items []UpsertDocItem) ! {
+	if items.len == 0 {
+		return
+	}
 	mut db := r.db
 	mut tx := orm.begin(mut db)!
 	mut committed := false
@@ -215,30 +246,40 @@ pub fn (r &SqliteIndexRepository) upsert_document(entry &domain.FileEntry, title
 			tx.rollback() or {}
 		}
 	}
-	target_path := entry.path
-	fts_row := FileFtsRow{
-		path:  target_path
-		title: title
-		body:  domain.enrich_index_text(body)
+	for item in items {
+		target_path := item.entry.path
+		enriched := domain.enrich_index_text(item.body)
+		fts_row := FileFtsRow{
+			path:  target_path
+			title: item.title
+			body:  enriched
+		}
+		tri_row := FileTrigramRow{
+			path:  target_path
+			title: item.title
+			body:  enriched
+		}
+		file_row := FileRow{
+			path:         target_path
+			name_lower:   os.base(target_path).to_lower()
+			mtime:        item.entry.mtime
+			size:         i64(item.entry.size)
+			is_dir:       if item.entry.is_dir { 1 } else { 0 }
+			dev:          i64(item.entry.dev)
+			ino:          i64(item.entry.ino)
+			has_body:     if item.has_body { 1 } else { 0 }
+			content_hash: item.content_hash
+			pinned:       if item.entry.pinned { 1 } else { 0 }
+			entry_kind:   item.entry.entry_kind
+		}
+		sql tx {
+			delete from FileFtsRow where path == target_path
+			insert fts_row into FileFtsRow
+			delete from FileTrigramRow where path == target_path
+			insert tri_row into FileTrigramRow
+			upsert file_row into FileRow
+		}!
 	}
-	file_row := FileRow{
-		path:         target_path
-		name_lower:   os.base(target_path).to_lower()
-		mtime:        entry.mtime
-		size:         i64(entry.size)
-		is_dir:       if entry.is_dir { 1 } else { 0 }
-		dev:          i64(entry.dev)
-		ino:          i64(entry.ino)
-		has_body:     if has_body { 1 } else { 0 }
-		content_hash: content_hash
-		pinned:       if entry.pinned { 1 } else { 0 }
-		entry_kind:   entry.entry_kind
-	}
-	sql tx {
-		delete from FileFtsRow where path == target_path
-		insert fts_row into FileFtsRow
-		upsert file_row into FileRow
-	}!
 	tx.commit()!
 	committed = true
 }
@@ -308,17 +349,36 @@ pub fn (r &SqliteIndexRepository) replace_text_embeddings(path string, model_id 
 	if chunks.len == 0 {
 		return error('cannot store zero embedding chunks')
 	}
+	r.replace_text_embeddings_batch(model_id, modality, [
+		BatchEmbeddingDoc{
+			path:   path
+			chunks: chunks
+			hash:   hash
+		},
+	])!
+}
+
+pub fn (r &SqliteIndexRepository) replace_text_embeddings_batch(model_id string, modality string, docs []BatchEmbeddingDoc) ! {
+	if docs.len == 0 {
+		return
+	}
 	mut db := r.db
 	db.begin()!
 	defer {
 		db.rollback() or {}
 	}
-	sql db {
-		delete from EmbeddingVectorRow where path == path && model_id == model_id && modality == modality
-	}!
-	for chunk in chunks {
-		r.upsert_embedding_chunk(path, model_id, modality, chunk.chunk_index, chunk.page_no,
-			chunk.snippet, chunk.vector, hash)!
+	for doc in docs {
+		if doc.chunks.len == 0 {
+			continue
+		}
+		p := doc.path
+		sql db {
+			delete from EmbeddingVectorRow where path == p && model_id == model_id && modality == modality
+		}!
+		for chunk in doc.chunks {
+			r.upsert_embedding_chunk(doc.path, model_id, modality, chunk.chunk_index, chunk.page_no,
+				chunk.snippet, chunk.vector, doc.hash)!
+		}
 	}
 	db.commit()!
 }
@@ -331,15 +391,20 @@ pub fn (r &SqliteIndexRepository) rename_path(old_path string, new_path string, 
 	}
 	mut affected := 0
 	if is_dir {
-		prefix_start := (old_path.runes().len + 1).str()
+		clean_old := old_path.trim_right('/')
+		clean_new := new_path.trim_right('/')
+		prefix_start := (clean_old.runes().len + 1).str()
 		for tbl in indexed_tables {
-			db.exec_param("DELETE FROM ${tbl} WHERE path = ?1 OR path LIKE ?1 || '/%'", new_path)!
-			db.exec_param_many("UPDATE ${tbl} SET path = ?1 || substr(path, CAST(?2 AS INTEGER)) WHERE path = ?3 OR path LIKE ?3 || '/%'",
-				[new_path, prefix_start, old_path])!
+			db.exec_param("DELETE FROM ${tbl} WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+				clean_new)!
+			db.exec_param_many("UPDATE ${tbl} SET path = ?1 || substr(path, CAST(?2 AS INTEGER)) WHERE path = ?3 OR (path >= ?3 || '/' AND path < ?3 || '0')",
+				[clean_new, prefix_start, clean_old])!
 			if tbl == 'files' {
 				affected += db.get_affected_rows_count()
 			}
 		}
+		db.exec_param_many('UPDATE files SET name_lower = ?1 WHERE path = ?2',
+			[os.base(clean_new).to_lower(), clean_new])!
 	} else {
 		for tbl in indexed_tables {
 			db.exec_param('DELETE FROM ${tbl} WHERE path = ?1', new_path)!

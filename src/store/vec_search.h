@@ -154,6 +154,11 @@ static inline DsearchVecCache* dsearch_ensure_cache(DsearchVecDb* w, const char*
     c->vecs = (int8_t*)dsearch_aligned_alloc32((size_t)cap * (size_t)q_len);
     c->inv_norms = (float*)dsearch_aligned_alloc32((size_t)cap * sizeof(float));
     c->rowids = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
+    if (!c->vecs || !c->inv_norms || !c->rowids) {
+        sqlite3_finalize(stmt);
+        dsearch_cache_clear(c);
+        return c;
+    }
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         if (sqlite3_column_int(stmt, 1) != q_len) continue;
@@ -164,9 +169,20 @@ static inline DsearchVecCache* dsearch_ensure_cache(DsearchVecDb* w, const char*
         if (c->count >= cap) {
             int old_cap = cap;
             cap *= 2;
-            c->vecs = (int8_t*)dsearch_aligned_realloc32(c->vecs, (size_t)old_cap * (size_t)q_len, (size_t)cap * (size_t)q_len);
-            c->inv_norms = (float*)dsearch_aligned_realloc32(c->inv_norms, (size_t)old_cap * sizeof(float), (size_t)cap * sizeof(float));
-            c->rowids = (int64_t*)realloc(c->rowids, (size_t)cap * sizeof(int64_t));
+            int8_t* nv = (int8_t*)dsearch_aligned_realloc32(c->vecs, (size_t)old_cap * (size_t)q_len, (size_t)cap * (size_t)q_len);
+            float* nn = (float*)dsearch_aligned_realloc32(c->inv_norms, (size_t)old_cap * sizeof(float), (size_t)cap * sizeof(float));
+            int64_t* nr = (int64_t*)realloc(c->rowids, (size_t)cap * sizeof(int64_t));
+            if (!nv || !nn || !nr) {
+                if (nv) c->vecs = nv;
+                if (nn) c->inv_norms = nn;
+                if (nr) c->rowids = nr;
+                sqlite3_finalize(stmt);
+                dsearch_cache_clear(c);
+                return c;
+            }
+            c->vecs = nv;
+            c->inv_norms = nn;
+            c->rowids = nr;
         }
         int8_t* dst = c->vecs + (size_t)c->count * (size_t)q_len;
         int64_t nsq = 0;

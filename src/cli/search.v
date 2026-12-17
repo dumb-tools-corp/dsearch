@@ -20,8 +20,11 @@ mut:
 	plain       bool
 	as_json     bool
 	no_color    bool
-	image_path  string
-	type_filter string
+	image_path    string
+	type_filter   string
+	in_filter     string
+	after_filter  string
+	before_filter string
 }
 
 struct SearchHitJson {
@@ -92,6 +95,27 @@ fn parse_search_opts(args []string, default_limit int) !SearchOpts {
 				}
 				opts.type_filter = args[i]
 			}
+			'--in' {
+				i++
+				if i >= args.len {
+					return error('missing value for ${a}')
+				}
+				opts.in_filter = args[i]
+			}
+			'--after' {
+				i++
+				if i >= args.len {
+					return error('missing value for ${a}')
+				}
+				opts.after_filter = args[i]
+			}
+			'--before' {
+				i++
+				if i >= args.len {
+					return error('missing value for ${a}')
+				}
+				opts.before_filter = args[i]
+			}
 			'--semantic' { opts.semantic, opts.no_semantic = true, false }
 			'--no-semantic' { opts.no_semantic, opts.semantic = true, false }
 			'--explain' { opts.explain = true }
@@ -113,6 +137,12 @@ fn parse_search_opts(args []string, default_limit int) !SearchOpts {
 					opts.mode = a.all_after('--mode=')
 				} else if a.starts_with('--type=') {
 					opts.type_filter = a.all_after('--type=')
+				} else if a.starts_with('--in=') {
+					opts.in_filter = a.all_after('--in=')
+				} else if a.starts_with('--after=') {
+					opts.after_filter = a.all_after('--after=')
+				} else if a.starts_with('--before=') {
+					opts.before_filter = a.all_after('--before=')
 				} else if a.starts_with('--image=') {
 					opts.image_path = a.all_after('--image=')
 				} else if a in ['-h', '--help'] {
@@ -173,6 +203,9 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 			println('  -n, --limit <N>       Maximum results (default: ${cfg.settings.search.default_limit})')
 			println('  -m, --mode <MODE>     all | files | content (default: all)')
 			println('  -t, --type <TYPE>     Filter entry type (event, contact, note, doc, image, pdf, ...)')
+			println('      --in <DIR>        Restrict to path/source substring (or inline `in:DIR`, `-in:DIR`)')
+			println('      --after <DATE>    Modified on/after YYYY[-MM[-DD]] (or inline `after:DATE`)')
+			println('      --before <DATE>   Modified before YYYY[-MM[-DD]] (or inline `before:DATE`)')
 			println('      --semantic        Force hybrid dense vector + lexical RRF')
 			println('      --no-semantic     Disable dense vector channel (pure lexical)')
 			println('      --explain         Show per-channel score breakdown')
@@ -199,6 +232,15 @@ pub fn run_search(cfg &config.AppConfig, args []string, is_query_cmd bool) ! {
 	mut q_parts := opts.query_parts.clone()
 	if opts.type_filter.len > 0 {
 		q_parts << 'type:${opts.type_filter}'
+	}
+	if opts.in_filter.len > 0 {
+		q_parts << 'in:${opts.in_filter}'
+	}
+	if opts.after_filter.len > 0 {
+		q_parts << 'after:${opts.after_filter}'
+	}
+	if opts.before_filter.len > 0 {
+		q_parts << 'before:${opts.before_filter}'
 	}
 	raw_query := q_parts.join(' ').trim_space()
 	want_previews := is_query_cmd || opts.as_json

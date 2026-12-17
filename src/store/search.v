@@ -33,14 +33,53 @@ fn truncate_snippet(s string) string {
 	return if clean.runes().len > 160 { '${domain.take_runes(clean, 160)}…' } else { clean }
 }
 
+// Compute exclusive lexicographical upper bound for prefix range scan without 0xFF overflow.
+fn prefix_upper_bound(prefix string) ?string {
+	mut b := prefix.bytes()
+	for i := b.len - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return b[..i + 1].bytestr()
+		}
+	}
+	return none
+}
+
+fn row_to_file_row(vals []string) FileRow {
+	return FileRow{
+		path:         vals[0]
+		name_lower:   vals[1]
+		mtime:        vals[2].i64()
+		size:         vals[3].i64()
+		is_dir:       vals[4].int()
+		has_body:     vals[7].int()
+		content_hash: vals[8]
+		entry_kind:   if vals.len > 9 { vals[9] } else { '' }
+	}
+}
+
 pub fn (r &SqliteIndexRepository) list_recent_files(limit int) ![]domain.SearchHit {
+	empty := domain.ParsedQuery{}
+	return r.list_recent_files_filtered(&empty, limit)
+}
+
+pub fn (r &SqliteIndexRepository) list_recent_files_filtered(parsed &domain.ParsedQuery, limit int) ![]domain.SearchHit {
 	db := r.db
 	lim := if limit < 1 { 1 } else if limit > 500 { 500 } else { limit }
-	files := sql db {
-		select from FileRow order by mtime desc limit lim
-	}!
-	mut hits := []domain.SearchHit{cap: files.len}
-	for f in files {
+	filter_sql, filter_params := build_sql_filter_clauses(parsed, 2)
+	mut params := [lim.str()]
+	params << filter_params
+	query := if filter_sql.len > 0 {
+		'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+		FROM files f WHERE ${filter_sql} ORDER BY f.mtime DESC LIMIT CAST(?1 AS INTEGER)'
+	} else {
+		'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+		FROM files f ORDER BY f.mtime DESC LIMIT CAST(?1 AS INTEGER)'
+	}
+	rows := db.exec_param_many(query, params)!
+	mut hits := []domain.SearchHit{cap: rows.len}
+	for row in rows {
+		f := row_to_file_row(row.vals)
 		is_dir := f.is_dir != 0
 		src := domain.resolve_entry_kind(f.path, is_dir, f.has_body != 0, f.entry_kind)
 		hits << domain.SearchHit{
@@ -71,11 +110,7 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 	lim := if limit > 0 { limit } else { 1 }
 	// Strict similarity floor so unrelated queries return zero matches instead of noise.
 	min_sim := if modality == 'clip' { f32(0.30) } else { f32(0.45) }
-	mut raw := []C.DsearchVecHitC{len: lim, init: C.DsearchVecHitC{
-		path:       unsafe { nil }
-		snippet:    unsafe { nil }
-		entry_kind: unsafe { nil }
-	}}
+	mut raw := []C.DsearchVecHitC{len: lim}
 	n := C.dsearch_vec_search(r.vec_conn, query_vector.data, query_vector.len, &char(model_id.str),
 		&char(modality.str), min_sim, lim, raw.data)
 	defer {
@@ -118,36 +153,127 @@ pub fn (r &SqliteIndexRepository) semantic_search(query_vector []f32, model_id s
 }
 
 pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) ![]domain.SearchHit {
+	parsed := domain.ParsedQuery{
+		raw:  query
+		text: query
+	}
+	return r.search_filtered(&parsed, limit, mode)
+}
+
+pub fn (r &SqliteIndexRepository) search_filtered(parsed &domain.ParsedQuery, limit int, mode string) ![]domain.SearchHit {
 	db := r.db
+	query := parsed.text
 	q_tokens := domain.tokenize_content(query)
 	q_lower := query.to_lower()
 	unique_toks := dedup_tokens(q_tokens)
+	filter_sql, filter_params := build_sql_filter_clauses(parsed, 3)
+	has_filter := filter_sql.len > 0
 
-	// 1. O(log N) B-tree filename prefix scan (no full-table scan in default mode).
+	// 1. O(log N) B-tree filename prefix scan + FTS5 title token match (finds substrings like `mece312_thermo.pdf`!).
 	mut fname_scores := map[string]f64{}
 	mut file_map := map[string]FileRow{}
 	if mode != 'content' {
 		needle := if unique_toks.len > 0 { unique_toks[0] } else { q_lower.trim_space() }
 		if needle.len > 0 {
-			mut hi_bytes := needle.bytes()
-			hi_bytes[hi_bytes.len - 1]++
-			mut rows := db.exec_param_many('SELECT path, name_lower, mtime, size, is_dir, dev, ino, has_body, content_hash, entry_kind
-				FROM files WHERE name_lower >= ?1 AND name_lower < ?2 LIMIT 200',
-				[needle, hi_bytes.bytestr()])!
-			if mode == 'files' && rows.len < limit {
-				rows = db.exec_param('SELECT path, name_lower, mtime, size, is_dir, dev, ino, has_body, content_hash, entry_kind
-					FROM files WHERE lower(path) LIKE ?1 LIMIT 300', '%${needle}%')!
+			mut rows := []sqlite.Row{}
+			if hi := prefix_upper_bound(needle) {
+				mut p_args := [needle, hi]
+				if has_filter {
+					p_args << filter_params
+				}
+				prefix_sql := if has_filter {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE f.name_lower >= ?1 AND f.name_lower < ?2 AND ${filter_sql} LIMIT 200'
+				} else {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE f.name_lower >= ?1 AND f.name_lower < ?2 LIMIT 200'
+				}
+				rows = db.exec_param_many(prefix_sql, p_args)!
+			} else {
+				mut p_args := [needle, needle]
+				if has_filter {
+					p_args << filter_params
+				}
+				prefix_sql := if has_filter {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE f.name_lower >= ?1 AND ${filter_sql} LIMIT 200'
+				} else {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE f.name_lower >= ?1 LIMIT 200'
+				}
+				rows = db.exec_param_many(prefix_sql, p_args)!
 			}
 			for row in rows {
 				p := row.vals[0]
 				sc := domain.score_filename_match(p, os.base(p), q_lower, q_tokens)
 				if sc > 0.0 {
 					fname_scores[p] = sc
-					file_map[p] = FileRow{
-						path: p, name_lower: row.vals[1], mtime: row.vals[2].i64(),
-						size: row.vals[3].i64(), is_dir: row.vals[4].int(),
-						has_body: row.vals[7].int(), content_hash: row.vals[8],
-						entry_kind: if row.vals.len > 9 { row.vals[9] } else { '' }
+					file_map[p] = row_to_file_row(row.vals)
+				}
+			}
+
+			// Also check FTS5 title column (O(log N)) so non-prefix filename tokens match in default mode.
+			if unique_toks.len > 0 && fname_scores.len < limit * 2 {
+				title_terms := select_fts_tokens(unique_toks, 5).map(format_fts_term(it)).join(' OR ')
+				title_q := 'title : (${title_terms})'
+				mut t_args := [title_q, '100']
+				if has_filter {
+					t_args << filter_params
+				}
+				title_sql := if has_filter {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files_fts
+					JOIN files f ON f.path = files_fts.path
+					WHERE files_fts MATCH ?1 AND ${filter_sql}
+					LIMIT CAST(?2 AS INTEGER)'
+				} else {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files_fts
+					JOIN files f ON f.path = files_fts.path
+					WHERE files_fts MATCH ?1
+					LIMIT CAST(?2 AS INTEGER)'
+				}
+				for row in db.exec_param_many(title_sql, t_args) or { [] } {
+					p := row.vals[0]
+					if p in fname_scores {
+						continue
+					}
+					sc := domain.score_filename_match(p, os.base(p), q_lower, q_tokens)
+					if sc > 0.0 {
+						fname_scores[p] = sc
+						file_map[p] = row_to_file_row(row.vals)
+					}
+				}
+			}
+
+			// Substring fallback on `name_lower` (and full path in `files` mode) when prefix + title FTS didn't fill results.
+			if fname_scores.len < limit {
+				esc_needle := '%${escape_like(needle)}%'
+				mut s_args := [esc_needle, '300']
+				if has_filter {
+					s_args << filter_params
+				}
+				sub_cond := if mode == 'files' {
+					"lower(f.path) LIKE ?1 ESCAPE '\\'"
+				} else {
+					"f.name_lower LIKE ?1 ESCAPE '\\'"
+				}
+				sub_sql := if has_filter {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE ${sub_cond} AND ${filter_sql} LIMIT CAST(?2 AS INTEGER)'
+				} else {
+					'SELECT f.path, f.name_lower, f.mtime, f.size, f.is_dir, f.dev, f.ino, f.has_body, f.content_hash, f.entry_kind
+					FROM files f WHERE ${sub_cond} LIMIT CAST(?2 AS INTEGER)'
+				}
+				for row in db.exec_param_many(sub_sql, s_args) or { [] } {
+					p := row.vals[0]
+					if p in fname_scores {
+						continue
+					}
+					sc := domain.score_filename_match(p, os.base(p), q_lower, q_tokens)
+					if sc > 0.0 {
+						fname_scores[p] = sc
+						file_map[p] = row_to_file_row(row.vals)
 					}
 				}
 			}
@@ -186,12 +312,14 @@ pub fn (r &SqliteIndexRepository) search(query string, limit int, mode string) !
 			queries << select_fts_tokens(unique_toks, 5).map(format_fts_term(it)).join(' OR ')
 			is_and_flags << false
 		}
-		run_fts_tiers(&db, queries, is_and_flags, selected_toks, limit, mut fts_hits, mut matched_slots)
+		run_fts_tiers(&db, queries, is_and_flags, selected_toks, limit, filter_sql, filter_params, mut
+			fts_hits, mut matched_slots)
 	}
 
-	// 3. OCR-typo trigram fallback only when FTS5 found zero matches.
+	// 3. Typo trigram fallback across both PDFs/notes and plain-text/Office/image docs when FTS5 found zero matches.
 	if fts_hits.len == 0 && unique_toks.len > 0 {
-		for p, th in search_trigram_pages(&db, unique_toks, limit, mut matched_slots) {
+		for p, th in search_trigram_all(&db, unique_toks, limit, filter_sql, filter_params, mut
+			matched_slots) {
 			if p !in fts_hits {
 				fts_hits[p] = th
 			}

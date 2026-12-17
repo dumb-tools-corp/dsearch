@@ -2,7 +2,7 @@ module store
 
 import db.sqlite
 
-pub const schema_version = 14
+pub const schema_version = 15
 
 pub fn init_schema(mut db sqlite.DB) ! {
 	ver := db.q_int('PRAGMA user_version;')!
@@ -14,18 +14,23 @@ pub fn init_schema(mut db sqlite.DB) ! {
 	}
 	db.journal_mode(.wal)!
 
-	// Non-destructive v13 -> v14 upgrade: add new columns without dropping existing index data.
-	if ver == 13 {
-		for alter in [
-			'ALTER TABLE files ADD COLUMN pinned INTEGER DEFAULT 0;',
-			"ALTER TABLE files ADD COLUMN entry_kind TEXT DEFAULT '';",
-			"ALTER TABLE image_cache ADD COLUMN meta_text TEXT DEFAULT '';",
-			"ALTER TABLE image_cache ADD COLUMN tags_text TEXT DEFAULT '';",
-			"ALTER TABLE image_cache ADD COLUMN caption_text TEXT DEFAULT '';",
-			"ALTER TABLE pdf_pages ADD COLUMN page_hash TEXT DEFAULT '';",
-		] {
-			db.exec(alter) or {}
+	// Non-destructive v13/v14 -> v15 upgrade: add new columns & files_trigram without dropping index data.
+	if ver == 13 || ver == 14 {
+		if ver == 13 {
+			for alter in [
+				'ALTER TABLE files ADD COLUMN pinned INTEGER DEFAULT 0;',
+				"ALTER TABLE files ADD COLUMN entry_kind TEXT DEFAULT '';",
+				"ALTER TABLE image_cache ADD COLUMN meta_text TEXT DEFAULT '';",
+				"ALTER TABLE image_cache ADD COLUMN tags_text TEXT DEFAULT '';",
+				"ALTER TABLE image_cache ADD COLUMN caption_text TEXT DEFAULT '';",
+				"ALTER TABLE pdf_pages ADD COLUMN page_hash TEXT DEFAULT '';",
+			] {
+				db.exec(alter) or {}
+			}
 		}
+		db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS files_trigram USING fts5(path UNINDEXED, title, body, tokenize='trigram', detail='none');")!
+		db.exec('DELETE FROM files_trigram;') or {}
+		db.exec('INSERT INTO files_trigram(path, title, body) SELECT path, title, body FROM files_fts;') or {}
 		db.exec('PRAGMA user_version = ${schema_version};')!
 		return
 	}
@@ -50,6 +55,7 @@ pub fn init_schema(mut db sqlite.DB) ! {
 		'CREATE INDEX IF NOT EXISTS idx_files_dev_ino ON files(dev, ino);',
 		'CREATE INDEX IF NOT EXISTS idx_files_name_lower ON files(name_lower);',
 		"CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path UNINDEXED, title, body, tokenize='porter unicode61');",
+		"CREATE VIRTUAL TABLE IF NOT EXISTS files_trigram USING fts5(path UNINDEXED, title, body, tokenize='trigram', detail='none');",
 		"CREATE VIRTUAL TABLE IF NOT EXISTS pdf_pages_fts USING fts5(path UNINDEXED, page_no UNINDEXED, body, content='pdf_pages', content_rowid='id', tokenize='porter unicode61');",
 		"CREATE VIRTUAL TABLE IF NOT EXISTS pdf_pages_trigram USING fts5(body, content='pdf_pages', content_rowid='id', tokenize='trigram', detail='none');",
 		'CREATE TRIGGER IF NOT EXISTS pdf_pages_ai AFTER INSERT ON pdf_pages BEGIN

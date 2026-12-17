@@ -21,6 +21,21 @@ pub fn take_runes(s string, max_n int) string {
 	return if runes.len <= max_n { s } else { runes[..max_n].string() }
 }
 
+// Truncate to at most `max_bytes` without splitting a multi-byte UTF-8 sequence.
+pub fn utf8_truncate_bytes(s string, max_bytes int) string {
+	if max_bytes <= 0 {
+		return ''
+	}
+	if s.len <= max_bytes {
+		return s
+	}
+	mut p := max_bytes
+	for p > 0 && (s[p] & 0xc0) == 0x80 {
+		p--
+	}
+	return s[..p]
+}
+
 pub fn compute_lexical_breakdown(bm25_raw f64, fts_matched bool, fts_is_and bool, total_slots f64, coverage f64, filename_bonus f64) ScoreBreakdown {
 	cov_mult := coverage * coverage
 	bm25_points := if fts_matched && bm25_raw > 0.0 {
@@ -120,7 +135,7 @@ pub fn fuzzy_token_similarity(query_tok string, candidate_word string) f64 {
 }
 
 pub fn inspect_passage_and_phrase(title string, body string, raw_query_norm string, q_tokens []string, existing_snippet string) (bool, string) {
-	body_cap := if body.len > 32_768 { body[..32_768] } else { body }
+	body_cap := utf8_truncate_bytes(body, 32_768)
 	can_phrase := raw_query_norm.len >= 6
 	if existing_snippet.len > 0 {
 		if !can_phrase {
@@ -188,7 +203,7 @@ pub fn inspect_passage_and_phrase(title string, body string, raw_query_norm stri
 }
 
 pub fn locate_match_line(body string, raw_query_norm string, q_tokens []string) int {
-	src := if body.len > 32_768 { body[..32_768] } else { body }
+	src := utf8_truncate_bytes(body, 32_768)
 	mut best_hits, mut best_line := 0, 0
 	for idx, line in src.split_into_lines() {
 		if line.len == 0 {

@@ -37,9 +37,11 @@ fn make_engine(cfg &config.AppConfig) ml.MlEngine {
 
 fn make_extractor(cfg &config.AppConfig) fs.CompositeTextExtractor {
 	return fs.CompositeTextExtractor{
-		images:    cfg.settings.indexing.images
-		notes:     cfg.settings.indexing.notes
-		documents: cfg.settings.indexing.documents
+		pdf:            cfg.settings.indexing.pdf
+		images:         cfg.settings.indexing.images
+		notes:          cfg.settings.indexing.notes
+		documents:      cfg.settings.indexing.documents
+		max_text_chars: cfg.settings.indexing.max_text_chars
 	}
 }
 

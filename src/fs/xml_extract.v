@@ -17,9 +17,14 @@ mut:
 
 // Reusable HTML/XHTML text extractor used by standalone HTML, EPUB chapters, and ZIM articles.
 pub fn extract_html_text(raw []u8) string {
+	return extract_html_text_with_limit(raw, max_text_chars)
+}
+
+pub fn extract_html_text_with_limit(raw []u8, char_limit int) string {
+	lim := if char_limit > 0 { char_limit } else { max_text_chars }
 	mut sb := strings.new_builder(if raw.len / 2 < 4096 { 4096 } else { raw.len / 2 })
 	mut b := ZipBudget{}
-	append_xml_text(raw, true, mut sb, mut b)
+	append_xml_text(raw, true, lim, mut sb, mut b)
 	return sb.str().trim_space()
 }
 
@@ -106,11 +111,74 @@ fn push_break(mut sb strings.Builder, newline bool) {
 	}
 }
 
-fn append_xml_text(xml_bytes []u8, is_xhtml bool, mut sb strings.Builder, mut b ZipBudget) {
+fn find_closing_raw_tag(s string, from int, tag_lower string) int {
+	needle := '</${tag_lower}'
+	nlen := needle.len
+	mut pos := from
+	for pos + nlen <= s.len {
+		if s[pos] == `<` && s[pos + 1] == `/` {
+			mut matched := true
+			for j := 2; j < nlen; j++ {
+				mut c := s[pos + j]
+				if c >= `A` && c <= `Z` {
+					c += 32
+				}
+				if c != needle[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				mut k := pos + nlen
+				for k < s.len && s[k] in [` `, `\t`, `\n`, `\r`] {
+					k++
+				}
+				if k < s.len && s[k] == `>` {
+					return k + 1
+				}
+			}
+		}
+		pos++
+	}
+	return s.len
+}
+
+fn natural_compare(a string, b string) int {
+	mut ia, mut ib := 0, 0
+	for ia < a.len && ib < b.len {
+		ca, cb := a[ia], b[ib]
+		if ca.is_digit() && cb.is_digit() {
+			sa, sb := ia, ib
+			for ia < a.len && a[ia].is_digit() {
+				ia++
+			}
+			for ib < b.len && b[ib].is_digit() {
+				ib++
+			}
+			na := a[sa..ia].u64()
+			nb := b[sb..ib].u64()
+			if na != nb {
+				return if na < nb { -1 } else { 1 }
+			}
+			if (ia - sa) != (ib - sb) {
+				return if (ia - sa) < (ib - sb) { -1 } else { 1 }
+			}
+		} else {
+			if ca != cb {
+				return if ca < cb { -1 } else { 1 }
+			}
+			ia++
+			ib++
+		}
+	}
+	return if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+fn append_xml_text(xml_bytes []u8, is_xhtml bool, char_limit int, mut sb strings.Builder, mut b ZipBudget) {
 	s := xml_bytes.bytestr()
 	mut i := 0
 	mut skip_depth := 0
-	for i < s.len && b.chars < max_text_chars {
+	for i < s.len && b.chars < char_limit {
 		if s[i] == `<` {
 			if s[i..].starts_with('<!--') {
 				end := s.index_after('-->', i + 4) or { break }
@@ -160,9 +228,15 @@ fn append_xml_text(xml_bytes []u8, is_xhtml bool, mut sb strings.Builder, mut b 
 				}
 				continue
 			}
-			// Keep <title> in HTML even inside <head>; skip script/style/svg/nav noise.
+			// Raw-text HTML blocks (<script>, <style>, <noscript>, <template>) may contain `<` operators;
+			// jump directly to their closing tag so JS/CSS never swallows the rest of the document.
+			if skip_depth == 0 && is_xhtml && local in ['script', 'style', 'noscript', 'template'] {
+				i = find_closing_raw_tag(s, i, local)
+				continue
+			}
+			// Keep <title> in HTML even inside <head>; skip svg and Office style/metadata noise.
 			should_skip := skip_depth > 0
-				|| (is_xhtml && local in ['script', 'style', 'svg', 'noscript', 'template'])
+				|| (is_xhtml && local == 'svg')
 				|| (!is_xhtml && (local in ['instrtext', 'deltext', 'fldchar', 'binary-data',
 					'automatic-styles', 'font-face-decls', 'styles', 'master-styles']
 				|| (local == 'c' && xml_attr(raw_tag.all_after(' '), 't') == 's')))
@@ -226,6 +300,11 @@ fn zip_read_member(mut z szip.Zip, target string, max_m u64, max_t u64, mut b Zi
 }
 
 pub fn extract_archive_document_text(path string, ext string) string {
+	return extract_archive_document_text_with_limit(path, ext, max_text_chars)
+}
+
+pub fn extract_archive_document_text_with_limit(path string, ext string, char_limit int) string {
+	lim := if char_limit > 0 { char_limit } else { max_text_chars }
 	mut z := szip.open_lazy(path) or { return '' }
 	defer {
 		z.close()
@@ -244,14 +323,16 @@ pub fn extract_archive_document_text(path string, ext string) string {
 			else { low.ends_with('.xml') }
 		}
 	})
-	members.sort()
+	members.sort_with_compare(fn (a &string, b &string) int {
+		return natural_compare(*a, *b)
+	})
 	for name in members {
-		if b.chars >= max_text_chars {
+		if b.chars >= lim {
 			break
 		}
 		if bytes := zip_read_member(mut z, name, max_archive_xml_bytes, max_archive_total_bytes, mut b) {
 			push_break(mut sb, true)
-			append_xml_text(bytes, is_xhtml, mut sb, mut b)
+			append_xml_text(bytes, is_xhtml, lim, mut sb, mut b)
 		}
 	}
 	return sb.str().trim_space()

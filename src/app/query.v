@@ -45,50 +45,65 @@ pub fn (s &QueryService) search_parsed(parsed &domain.ParsedQuery, limit int, mo
 		if !has_filters {
 			return []domain.SearchHit{}
 		}
-		mut recent := s.repo.list_recent_files(math.max(fetch_limit, 200))!
+		mut recent := s.repo.list_recent_files_filtered(parsed, math.max(fetch_limit, 200))!
 		recent = recent.filter(parsed.matches_file(it.path, it.source, it.mtime))
 		return if recent.len > target_limit { recent[..target_limit].clone() } else { recent }
 	}
 
 	mut hits := []domain.SearchHit{}
 	if !semantic || mode == 'files' {
-		hits = s.repo.search(text, fetch_limit, mode)!
+		hits = s.repo.search_filtered(parsed, fetch_limit, mode)!
 	} else {
-		vec_lim := math.max(fetch_limit * 5, 50)
+		vec_lim := if has_filters { math.max(fetch_limit * 5, 150) } else { math.max(fetch_limit * 5, 50) }
 		has_text_emb := s.repo.has_any_embeddings(ml.text_model_id, 'text')
 		has_clip_emb := parsed.allows_images() && s.repo.has_any_embeddings(ml.clip_model_id, 'clip')
-		// Overlap MiniLM text embedding, CLIP text embedding, and SQLite lexical search across threads.
-		embed_task := if has_text_emb {
-			spawn fn (engine &ml.MlEngine, q string) []f32 {
+
+		// Overlap MiniLM text embedding, CLIP text embedding, and SQLite lexical search only when models exist.
+		mut channels := [][]domain.SearchHit{}
+		if has_text_emb && has_clip_emb {
+			embed_task := spawn fn (engine &ml.MlEngine, q string) []f32 {
 				return engine.embed_document(q) or { []f32{} }
 			}(s.ml, text)
-		} else {
-			spawn fn () []f32 {
-				return []f32{}
-			}()
-		}
-		clip_task := if has_clip_emb {
-			spawn fn (engine &ml.MlEngine, q string) []f32 {
+			clip_task := spawn fn (engine &ml.MlEngine, q string) []f32 {
 				return engine.embed_clip_text(q) or { []f32{} }
 			}(s.ml, text)
+			channels << s.repo.search_filtered(parsed, math.max(fetch_limit * 3, 30), mode)!
+			vec := embed_task.wait()
+			if vec.len > 0 {
+				if vec_hits := s.repo.semantic_search(vec, ml.text_model_id, 'text', vec_lim) {
+					channels << vec_hits
+				}
+			}
+			cvec := clip_task.wait()
+			if cvec.len > 0 {
+				if clip_hits := s.repo.semantic_search(cvec, ml.clip_model_id, 'clip', vec_lim) {
+					channels << clip_hits
+				}
+			}
+		} else if has_text_emb {
+			embed_task := spawn fn (engine &ml.MlEngine, q string) []f32 {
+				return engine.embed_document(q) or { []f32{} }
+			}(s.ml, text)
+			channels << s.repo.search_filtered(parsed, math.max(fetch_limit * 3, 30), mode)!
+			vec := embed_task.wait()
+			if vec.len > 0 {
+				if vec_hits := s.repo.semantic_search(vec, ml.text_model_id, 'text', vec_lim) {
+					channels << vec_hits
+				}
+			}
+		} else if has_clip_emb {
+			clip_task := spawn fn (engine &ml.MlEngine, q string) []f32 {
+				return engine.embed_clip_text(q) or { []f32{} }
+			}(s.ml, text)
+			channels << s.repo.search_filtered(parsed, math.max(fetch_limit * 3, 30), mode)!
+			cvec := clip_task.wait()
+			if cvec.len > 0 {
+				if clip_hits := s.repo.semantic_search(cvec, ml.clip_model_id, 'clip', vec_lim) {
+					channels << clip_hits
+				}
+			}
 		} else {
-			spawn fn () []f32 {
-				return []f32{}
-			}()
-		}
-
-		mut channels := [s.repo.search(text, math.max(fetch_limit * 3, 30), mode)!]
-		vec := embed_task.wait()
-		if vec.len > 0 {
-			if vec_hits := s.repo.semantic_search(vec, ml.text_model_id, 'text', vec_lim) {
-				channels << vec_hits
-			}
-		}
-		cvec := clip_task.wait()
-		if cvec.len > 0 {
-			if clip_hits := s.repo.semantic_search(cvec, ml.clip_model_id, 'clip', vec_lim) {
-				channels << clip_hits
-			}
+			channels << s.repo.search_filtered(parsed, math.max(fetch_limit * 3, 30), mode)!
 		}
 		hits = reciprocal_rank_fusion(channels, fetch_limit)
 	}
@@ -112,6 +127,13 @@ pub fn reciprocal_rank_fusion(channels [][]domain.SearchHit, limit int) []domain
 			mut contrib := 1.0 / (60.0 + f64(rank) + 1.0)
 			if hit.phrase {
 				contrib += 0.025
+			}
+			if hit.has_explain {
+				if hit.explain.filename_bonus >= 900.0 {
+					contrib += 0.025
+				} else if hit.explain.filename_bonus >= 540.0 {
+					contrib += 0.015
+				}
 			}
 			inc_dense := if hit.has_explain { hit.explain.dense_vector_sim } else { 0.0 }
 			if inc_dense >= 0.35 {

@@ -15,7 +15,7 @@ fn C.close(fd int) int
 fn C.dsearch_sniff_is_text(buf &u8, n int) int
 
 pub const max_extract_bytes = u64(100 * 1024 * 1024)
-pub const max_text_chars = 1_000_000
+pub const max_text_chars = 2_500_000
 
 pub enum FileKind {
 	binary

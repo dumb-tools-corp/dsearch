@@ -228,9 +228,11 @@ pub fn (r &SqliteIndexRepository) model_job_pending(path string, task string) !b
 
 pub fn (r &SqliteIndexRepository) compact_db() !int {
 	r.db.exec('DELETE FROM files_fts WHERE path NOT IN (SELECT path FROM files);')!
+	r.db.exec('DELETE FROM files_trigram WHERE path NOT IN (SELECT path FROM files);') or {}
 	r.db.exec('DELETE FROM embedding_vectors WHERE path NOT IN (SELECT path FROM files);')!
 	converted := C.dsearch_vec_quantize_legacy(&char(r.db_path.str))
 	r.db.exec("INSERT INTO files_fts(files_fts) VALUES('optimize');") or {}
+	r.db.exec("INSERT INTO files_trigram(files_trigram) VALUES('optimize');") or {}
 	r.db.exec("INSERT INTO pdf_pages_fts(pdf_pages_fts) VALUES('optimize');") or {}
 	r.db.exec("INSERT INTO pdf_pages_trigram(pdf_pages_trigram) VALUES('optimize');") or {}
 	r.db.exec('PRAGMA auto_vacuum = INCREMENTAL;')!
@@ -280,7 +282,8 @@ pub fn (r &SqliteIndexRepository) remove_prefix(target string) !int {
 	}
 	mut affected := 0
 	for tbl in indexed_tables {
-		db.exec_param("DELETE FROM ${tbl} WHERE path = ?1 OR path LIKE ?1 || '/%'", clean)!
+		db.exec_param("DELETE FROM ${tbl} WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+			clean)!
 		if tbl == 'files' {
 			affected += db.get_affected_rows_count()
 		}

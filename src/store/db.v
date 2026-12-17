@@ -11,14 +11,14 @@ pub struct C.sqlite3 {}
 pub struct C.sqlite3_stmt {}
 
 pub struct C.DsearchVecHitC {
-	path       &char
+	path       &char = unsafe { nil }
 	page_no    int
-	snippet    &char
+	snippet    &char = unsafe { nil }
 	sim        f32
 	mtime      i64
 	size       u64
 	is_dir     int
-	entry_kind &char
+	entry_kind &char = unsafe { nil }
 }
 
 fn C.dsearch_vec_open(path &char) &C.sqlite3

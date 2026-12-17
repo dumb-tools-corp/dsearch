@@ -120,10 +120,10 @@ pub fn run_doctor(cfg &config.AppConfig, _ []string) ! {
 	}
 	println('  PP-OCR printed:      ${check(os.is_file(os.join_path(cfg.models_dir, 'ppocr', 'det', 'inference.onnx')) && os.is_file(os.join_path(cfg.models_dir, 'ppocr', 'rec', 'inference.onnx')))}')
 	println('  PP-OCR handwriting:  ${check(os.is_file(os.join_path(cfg.models_dir, 'ppocr-handwriting', 'rec', 'inference.onnx')))}')
-	println('  MiniLM-L6-v2 text:   ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'text-minilm')))}')
-	println('  CLIP ViT-B/32 text:  ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-text')))}')
-	println('  CLIP ViT-B/32 image: ${check(os.is_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-image')))}')
-	println('  Captioner (optional):${check(os.is_dir(os.join_path(cfg.models_dir, 'caption')))}')
+	println('  MiniLM-L6-v2 text:   ${check(find_installed_in_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'text-minilm'), 'model_quantized.onnx') || find_installed_in_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'text-minilm'), 'model.onnx'))}')
+	println('  CLIP ViT-B/32 text:  ${check(find_installed_in_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-text'), 'model.onnx'))}')
+	println('  CLIP ViT-B/32 image: ${check(find_installed_in_dir(os.join_path(cfg.models_dir, 'embeddings', 'fastembed', 'clip-vit-b32-image'), 'model.onnx'))}')
+	println('  Captioner (optional):${check(os.is_file(os.join_path(cfg.models_dir, 'caption', 'encoder_model_quantized.onnx')) || os.is_file(os.join_path(cfg.models_dir, 'caption', 'encoder_model.onnx')))}')
 
 	println('\n[database]')
 	if !os.is_file(cfg.db_path) {
@@ -147,11 +147,14 @@ pub fn run_config(cfg &config.AppConfig, args []string) ! {
 		return
 	}
 	if args[0] in ['-h', '--help', 'help'] {
-		println('Usage: dsearch config <show | path | init | set <key> <value>>')
+		println('Usage: dsearch config <show | path | init | set <key> <value> | add <list_key> <value> | remove <list_key> <value>>')
 		return
 	}
+	home := os.getenv_opt('HOME') or { '/tmp' }
 	match args[0] {
-		'path' { println(cfg.config_path) }
+		'path' {
+			println(cfg.config_path)
+		}
 		'init' {
 			s := config.default_settings()
 			cfg.write_settings(&s)!
@@ -162,41 +165,38 @@ pub fn run_config(cfg &config.AppConfig, args []string) ! {
 				return error('Usage: dsearch config set <key> <value>')
 			}
 			mut s := cfg.settings
-			apply_config_set(mut s, args[1], args[2])!
+			config.apply_setting(mut s, args[1], args[2])!
 			cfg.write_settings(&s)!
 			println('Updated ${args[1]} = ${args[2]} in ${cfg.config_path}')
 		}
-		else { return error('unknown config subcommand: ${args[0]}') }
-	}
-}
-
-fn parse_bool_val(v string) !bool {
-	return match v.to_lower() {
-		'1', 'true', 'yes', 'on' { true }
-		'0', 'false', 'no', 'off' { false }
-		else { return error('expected boolean value, got: ${v}') }
-	}
-}
-
-fn apply_config_set(mut s config.DsearchSettings, key string, val string) ! {
-	match key {
-		'search.default_limit' { s.search.default_limit = val.int() }
-		'search.include_hidden' { s.search.include_hidden = parse_bool_val(val)! }
-		'indexing.embeddings_enabled' { s.indexing.embeddings_enabled = parse_bool_val(val)! }
-		'indexing.pdf.enabled' { s.indexing.pdf.enabled = parse_bool_val(val)! }
-		'indexing.pdf.ocr_scanned_pages' { s.indexing.pdf.ocr_scanned_pages = parse_bool_val(val)! }
-		'indexing.pdf.page_limit' { s.indexing.pdf.page_limit = val.int() }
-		'indexing.notes.enabled' { s.indexing.notes.enabled = parse_bool_val(val)! }
-		'indexing.notes.ocr_pages' { s.indexing.notes.ocr_pages = parse_bool_val(val)! }
-		'indexing.notes.binary' { s.indexing.notes.binary = val }
-		'indexing.documents.zim' { s.indexing.documents.zim = parse_bool_val(val)! }
-		'indexing.images.enabled' { s.indexing.images.enabled = parse_bool_val(val)! }
-		'indexing.images.ocr' { s.indexing.images.ocr = parse_bool_val(val)! }
-		'indexing.images.clip_tags' { s.indexing.images.clip_tags = parse_bool_val(val)! }
-		'indexing.images.caption' { s.indexing.images.caption = parse_bool_val(val)! }
-		'models.inference_threads' { s.models.inference_threads = val.int() }
-		'resources.pause_on_battery' { s.resources.pause_on_battery = parse_bool_val(val)! }
-		'resources.max_cpu_load_per_core' { s.resources.max_cpu_load_per_core = val.f64() }
-		else { return error('unsupported config key: ${key}') }
+		'add' {
+			if args.len < 3 {
+				return error('Usage: dsearch config add <list_key> <value>')
+			}
+			mut s := cfg.settings
+			changed := config.apply_list_setting(mut s, args[1], args[2], true, home)!
+			cfg.write_settings(&s)!
+			if changed {
+				println('Added ${args[2]} to ${args[1]} in ${cfg.config_path}')
+			} else {
+				println('${args[2]} is already present in ${args[1]}')
+			}
+		}
+		'remove', 'rm' {
+			if args.len < 3 {
+				return error('Usage: dsearch config remove <list_key> <value>')
+			}
+			mut s := cfg.settings
+			changed := config.apply_list_setting(mut s, args[1], args[2], false, home)!
+			cfg.write_settings(&s)!
+			if changed {
+				println('Removed ${args[2]} from ${args[1]} in ${cfg.config_path}')
+			} else {
+				println('${args[2]} was not found in ${args[1]}')
+			}
+		}
+		else {
+			return error('unknown config subcommand: ${args[0]}')
+		}
 	}
 }
